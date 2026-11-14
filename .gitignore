@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+logs/
+plugin/config.toml
+*.log
+*.jsonl
+cookies*.txt
+.env

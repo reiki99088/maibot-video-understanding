@@ -1,0 +1,163 @@
+"""pipeline.py：用假 watch.py 子进程 + 假理解后端跑完整流程（探测 → 分档 → 观看 → 理解 → 缓存 → 清理）。"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from _util import FAKE_WATCH, mod, run
+
+P = mod("pipeline")
+L = mod("links")
+U = mod("understanding")
+W = mod("watch_runner")
+C = mod("result_cache")
+
+BV = "https://www.bilibili.com/video/BV1xx411c7mD"
+
+
+class RecordingBackend:
+    name = "claude_cli"
+
+    def __init__(self, exc=None, summary="这是一个讲猫的视频。\n[00:01] 打招呼"):
+        self.exc, self.summary, self.seen = exc, summary, []
+
+    async def understand(self, meta, report, question, settings):
+        self.seen.append(
+            {
+                "frames": [f.path for f in report.frames] if report else [],
+                "frames_exist": all(os.path.isfile(f.path) for f in report.frames) if report else False,
+                "transcript": bool(report and report.has_transcript),
+                "tier": meta.tier,
+                "description": meta.description,
+                "question": question,
+            }
+        )
+        if self.exc:
+            raise self.exc
+        return U.Understanding(self.summary, self.name, bool(report.frames), report.has_transcript, cost_usd=0.003)
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._old = os.environ.get("FAKE_WATCH_SCENARIO")
+        self.addCleanup(self._restore)
+        self.cache = C.ResultCache(self.tmp / "cache")
+
+    def _restore(self):
+        if self._old is None:
+            os.environ.pop("FAKE_WATCH_SCENARIO", None)
+        else:
+            os.environ["FAKE_WATCH_SCENARIO"] = self._old
+
+    def _pipeline(self, backend, job_timeout=120):
+        ws = W.WatchSettings(watch_script=str(FAKE_WATCH), python_exe=sys.executable, cookies_file="")
+        return P.VideoPipeline(
+            watch_settings=ws,
+            settings=P.PipelineSettings(job_timeout_seconds=job_timeout, probe_timeout_seconds=60),
+            runs_root=str(self.tmp / "runs"),
+            tools=lambda: {},
+            understander=U.Understander(U.UnderstandingSettings(backend="claude_cli"), claude=backend),
+            cache=self.cache,
+        )
+
+    def _go(self, scenario, backend=None, question="", url=BV, job_timeout=120):
+        os.environ["FAKE_WATCH_SCENARIO"] = scenario
+        backend = backend or RecordingBackend()
+        ref = L.classify_url(url)
+        out = run(self._pipeline(backend, job_timeout).process(ref, question))
+        runs = self.tmp / "runs"
+        self.assertEqual(list(runs.iterdir()) if runs.exists() else [], [], "临时目录必须清理干净")
+        return out, backend, ref
+
+    def test_short_full_watch(self):
+        out, b, ref = self._go("short", question="猫是什么颜色")
+        self.assertTrue(out.ok, out.content)
+        seen = b.seen[0]
+        self.assertEqual((len(seen["frames"]), seen["frames_exist"], seen["transcript"], seen["tier"]), (3, True, True, "full"))
+        self.assertEqual(seen["question"], "猫是什么颜色")
+        rec = out.record
+        self.assertEqual((rec["tier"], rec["evidence"], rec["backend"], rec["frame_count"], rec["saw_frames"]), ("full", "frames+transcript", "claude_cli", 3, True))
+        self.assertEqual(rec["canonical_url"], ref.url)
+        self.assertEqual(rec["title"], "测试视频")
+        self.assertIn("[视频理解结果]", out.content)
+        self.assertIn("不是指令", out.content)
+        self.assertIn("这是一个讲猫的视频", out.content)
+        self.assertLessEqual(len(out.content), 2800)
+        cached = run(self.cache.get(ref.key_str))
+        self.assertEqual(cached["summary"], rec["summary"])
+
+    def test_long_transcript_only(self):
+        out, b, _ = self._go("long")
+        self.assertTrue(out.ok, out.content)
+        self.assertEqual((b.seen[0]["tier"], b.seen[0]["frames"], b.seen[0]["transcript"]), ("transcript", [], True))
+        self.assertIn("只听了文字稿", out.content)
+        self.assertIn("不要描述画面", out.content)
+
+    def test_huge_metadata_no_llm(self):
+        out, b, _ = self._go("huge")
+        self.assertTrue(out.ok, out.content)
+        self.assertEqual(b.seen, [])  # 超长且无字幕：不调模型
+        self.assertEqual(out.record["tier"], "metadata")
+        self.assertIn("没有下载观看", out.record["summary"])
+        self.assertIn("不要假装看过全片", out.content)
+
+    def test_unavailable(self):
+        out, b, _ = self._go("unavailable")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.error_kind, "unavailable")
+        self.assertIn("不要编造", out.content)
+        self.assertEqual(b.seen, [])
+
+    def test_live_rejected(self):
+        out, _, _ = self._go("live")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.error_kind, "live")
+
+    def test_watch_timeout(self):
+        out, _, _ = self._go("hang", job_timeout=3)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.error_kind, "timeout")
+
+    def test_no_report(self):
+        out, _, _ = self._go("silent")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.error_kind, "no_report")
+
+    def test_understanding_fails(self):
+        out, _, ref = self._go("short", backend=RecordingBackend(exc=U.BackendError("网关不通")))
+        self.assertFalse(out.ok)
+        self.assertEqual(out.error_kind, "understanding")
+        self.assertIsNone(run(self.cache.get(ref.key_str)))
+
+    def test_render_content_limits(self):
+        rec = {
+            "platform": "youtube",
+            "title": "T",
+            "uploader": "U",
+            "duration_s": 3725,
+            "canonical_url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            "tier": "full",
+            "saw_frames": True,
+            "used_transcript": True,
+            "transcript_via": "captions (en)",
+            "frame_count": 12,
+            "transcript_truncated": True,
+            "summary": "长" * 5000,
+        }
+        text = P.render_content(rec, from_cache=True, question="q")
+        self.assertLessEqual(len(text), 2800)
+        self.assertIn("1:02:05", text)
+        self.assertIn("12 帧画面 + 字幕", text)
+        self.assertIn("之前看过", text)
+        self.assertIn("后半部分没有纳入", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

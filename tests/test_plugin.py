@@ -1,0 +1,318 @@
+"""plugin.py：按 MaiBot 加载器方式加载、manifest 用宿主模型校验、配置、隐藏工具 hook、watch_video 处理流程（假 ctx）。
+
+需要 MaiBot 的 python-env（有 maibot_sdk）。宿主 manifest 模型只读导入，不写入 MaiBot 目录（-B 运行）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from _util import FAKE_WATCH, PLUGIN_DIR, host_manifest_model, load_plugin_entry, mod, run
+
+M = load_plugin_entry()
+J = M.JobOutcome
+BV = "https://www.bilibili.com/video/BV1xx411c7mD"
+BV_KEY = "bilibili:BV1xx411c7mD:p1"
+
+
+class FakeMessage:
+    def __init__(self, by_id=None, recent=None):
+        self.by_id, self.recent, self.calls = by_id or {}, recent or [], []
+
+    async def get_by_id(self, message_id, *, chat_id="", **kw):
+        self.calls.append(("get_by_id", message_id, chat_id))
+        return self.by_id.get(message_id)
+
+    async def get_recent(self, chat_id, limit=10):
+        self.calls.append(("get_recent", chat_id, limit))
+        return self.recent
+
+
+class FakeMaisaka:
+    def __init__(self):
+        self.appended, self.triggered = [], []
+        outer = self
+
+        class Ctx:
+            async def append(self, stream_id, content, **kw):
+                outer.appended.append((stream_id, content, kw))
+                return {"success": True}
+
+        class Pro:
+            async def trigger(self, stream_id, intent, **kw):
+                outer.triggered.append((stream_id, intent, kw))
+                return {"success": True}
+
+        self.context, self.proactive = Ctx(), Pro()
+
+
+class FakePipeline:
+    def __init__(self, delay=0.0, ok=True):
+        self.delay, self.ok, self.calls = delay, ok, []
+
+    async def process(self, ref, question=""):
+        self.calls.append((ref.key_str, question))
+        await asyncio.sleep(self.delay)
+        return J(self.ok, f"[视频理解结果] {ref.key_str}", ref.key_str, "测试视频", record={"summary": "s"})
+
+
+def make_plugin(tmp: Path, *, groups=("123",), sync_wait=45, message=None, streams=None, cooldown=0, quota=30):
+    p = M.create_plugin()
+    p.set_plugin_config(
+        {
+            "plugin": {"enabled": True, "config_version": "1.0.0"},
+            "access": {"allowed_groups": list(groups), "allow_private": False},
+            "watch": {"watch_script": str(FAKE_WATCH), "cookies_file": ""},
+            "limits": {"sync_wait_seconds": sync_wait, "per_stream_cooldown_seconds": cooldown, "daily_quota": quota},
+            "claude_cli": {"executable": str(tmp / "no-claude.exe")},
+            "understanding": {"backend": "auto"},
+        }
+    )
+
+    async def call_capability(name, timeout_ms=None, **kw):
+        assert name == "chat.get_all_streams"
+        return streams if streams is not None else []
+
+    ctx = SimpleNamespace(
+        logger=logging.getLogger("plugin.local.video-understanding.test"),
+        paths=SimpleNamespace(data_dir=tmp / "data", runtime_dir=tmp / "runtime"),
+        maisaka=FakeMaisaka(),
+        message=message or FakeMessage(),
+        llm=SimpleNamespace(generate=None),
+        call_capability=call_capability,
+    )
+    p._set_context(ctx)
+    return p, ctx
+
+
+class LoadAndManifest(unittest.TestCase):
+    def test_components(self):
+        p = M.create_plugin()
+        comps = {c["name"]: c for c in p.get_components()}
+        self.assertEqual(set(comps), {"watch_video", "video_understanding_tool_scope"})
+        tool = comps["watch_video"]
+        self.assertEqual(str(tool.get("type") or tool.get("component_type")), "TOOL")
+        blob = json.dumps(tool, ensure_ascii=False, default=str)
+        self.assertIn("visible", blob)
+        for name in ("url", "msg_id", "question"):
+            self.assertIn(name, blob)
+
+    def test_manifest_with_host_model(self):
+        PluginManifest = host_manifest_model()
+        if PluginManifest is None:
+            self.skipTest("找不到 MaiBot 源码目录")
+        data = json.loads((PLUGIN_DIR / "_manifest.json").read_text(encoding="utf-8"))
+        m = PluginManifest.model_validate(data)
+        self.assertEqual(m.id, "local.video-understanding")
+        caps = set(m.capabilities)
+        self.assertTrue({"maisaka.context.append", "maisaka.proactive.trigger", "message.get_by_id", "message.get_recent", "llm.generate", "chat.get_all_streams"} <= caps)
+
+    def test_config_defaults_and_example(self):
+        cfg = M.VideoUnderstandingConfig()
+        self.assertEqual(cfg.access.allowed_groups, [])  # 默认对所有群关闭
+        self.assertFalse(cfg.access.allow_private)
+        self.assertEqual(cfg.understanding.backend, "auto")
+        self.assertEqual(cfg.claude_cli.model, "haiku")
+        self.assertEqual(cfg.limits.sync_wait_seconds, 45)
+        example = tomllib.loads((PLUGIN_DIR / "config.example.toml").read_text(encoding="utf-8"))
+        parsed = M.VideoUnderstandingConfig.model_validate(example)
+        self.assertEqual(parsed.model_dump(), cfg.model_dump())  # 示例与默认值一致
+        self.assertEqual(M.AccessSection(allowed_groups=[123, " 456 "]).allowed_groups, ["123", "456"])
+        self.assertEqual(M.AccessSection(allowed_groups="123，456").allowed_groups, ["123", "456"])
+
+    def test_no_bytecode_in_plugin_dir(self):
+        self.assertEqual(list(PLUGIN_DIR.rglob("__pycache__")), [])
+
+
+class HandlerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _with_plugin(self, body, **kw):
+        async def go():
+            p, ctx = make_plugin(self.tmp, **kw)
+            await p.on_load()
+            try:
+                return await body(p, ctx)
+            finally:
+                await p.on_unload()
+
+        return run(go())
+
+    def test_closed_by_default(self):
+        async def body(p, ctx):
+            fake = FakePipeline()
+            p._pipeline = lambda: fake
+            r = await p.watch_video(url=BV, stream_id="s1", group_id="123")
+            self.assertFalse(r["success"])
+            self.assertIn("没有开放", r["content"])
+            r = await p.watch_video(url=BV, stream_id="s2", group_id="")
+            self.assertFalse(r["success"])
+            self.assertEqual(fake.calls, [])
+
+        self._with_plugin(body, groups=())
+
+    def test_sync_success_then_cache(self):
+        async def body(p, ctx):
+            fake = FakePipeline()
+            p._pipeline = lambda: fake
+            r = await p.watch_video(url=f"{BV}?share_source=qq", question="讲了啥", stream_id="s1", group_id="123")
+            self.assertTrue(r["success"], r)
+            self.assertIn(BV_KEY, r["content"])
+            self.assertEqual(fake.calls, [(BV_KEY, "讲了啥")])
+            # 写入缓存后再问：不再处理
+            await p._cache.put(BV_KEY, {"platform": "bilibili", "title": "缓存标题", "canonical_url": BV + "/", "tier": "full", "summary": "缓存总结"})
+            r2 = await p.watch_video(url=BV, stream_id="s1", group_id="123")
+            self.assertTrue(r2["success"])
+            self.assertIn("缓存总结", r2["content"])
+            self.assertIn("之前看过", r2["content"])
+            self.assertEqual(len(fake.calls), 1)
+
+        self._with_plugin(body)
+
+    def test_background_and_reinjection(self):
+        async def body(p, ctx):
+            fake = FakePipeline(delay=0.3)
+            p._pipeline = lambda: fake
+            r = await p.watch_video(url=BV, stream_id="s1", group_id="123")
+            self.assertTrue(r["success"])
+            self.assertIn("后台", r["content"])
+            self.assertIn("不要编造", r["content"])
+            # 同一视频再次请求：合并到同一任务
+            r2 = await p.watch_video(url=BV, stream_id="s1", group_id="123")
+            self.assertIn("后台", r2["content"])
+            await asyncio.sleep(0.6)
+            self.assertEqual(len(fake.calls), 1)
+            self.assertEqual(len(ctx.maisaka.appended), 1)
+            sid, content, kw = ctx.maisaka.appended[0]
+            self.assertEqual(sid, "s1")
+            self.assertTrue(content[0]["data"].startswith("[视频理解结果·后台完成]"))
+            self.assertEqual(len(ctx.maisaka.triggered), 1)
+
+        self._with_plugin(body, sync_wait=0)
+
+    def test_background_failure_also_reinjected(self):
+        async def body(p, ctx):
+            p._pipeline = lambda: FakePipeline(delay=0.2, ok=False)
+            await p.watch_video(url=BV, stream_id="s1", group_id="123")
+            await asyncio.sleep(0.5)
+            self.assertTrue(ctx.maisaka.appended[0][1][0]["data"].startswith("[视频理解结果·后台失败]"))
+            self.assertEqual(len(ctx.maisaka.triggered), 1)
+
+        self._with_plugin(body, sync_wait=0)
+
+    def test_locate_by_msg_id_card_and_reply(self):
+        card = {"meta": {"news": {"title": "卡片标题", "jumpUrl": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}}}
+        msgs = {
+            "-5": {"message_info": {"additional_config": {"platform_card_payloads": [{"payload": json.dumps(card)}]}}},
+            "-6": {"raw_message": [{"type": "reply", "data": {"target_message_id": "-5"}}, {"type": "text", "data": "你看看这个"}]},
+        }
+        message = FakeMessage(by_id=msgs)
+
+        async def body(p, ctx):
+            fake = FakePipeline()
+            p._pipeline = lambda: fake
+            r = await p.watch_video(msg_id="-6", stream_id="s1", group_id="123")
+            self.assertTrue(r["success"], r)
+            self.assertEqual(fake.calls[0][0], "youtube:jNQXAC9IVRw:p1")
+            self.assertIn(("get_by_id", "-5", "s1"), message.calls)
+
+        self._with_plugin(body, message=message)
+
+    def test_locate_recent_newest_first(self):
+        recent = [
+            {"processed_plain_text": "旧的 https://www.youtube.com/watch?v=jNQXAC9IVRw"},
+            {"processed_plain_text": f"新的 {BV}"},
+            {"processed_plain_text": "闲聊"},
+        ]
+        message = FakeMessage(recent=recent)
+
+        async def body(p, ctx):
+            fake = FakePipeline()
+            p._pipeline = lambda: fake
+            r = await p.watch_video(stream_id="s1", group_id="123")
+            self.assertTrue(r["success"], r)
+            self.assertEqual(fake.calls[0][0], BV_KEY)
+
+        self._with_plugin(body, message=message)
+
+    def test_nothing_found_and_unsupported(self):
+        async def body(p, ctx):
+            p._pipeline = lambda: FakePipeline()
+            r = await p.watch_video(stream_id="s1", group_id="123")
+            self.assertFalse(r["success"])
+            self.assertIn("没找到", r["content"])
+            r = await p.watch_video(url="https://live.bilibili.com/123", stream_id="s1", group_id="123")
+            self.assertFalse(r["success"])
+            self.assertIn("直播间", r["content"])
+
+        self._with_plugin(body)
+
+    def test_rate_limit(self):
+        async def body(p, ctx):
+            p._pipeline = lambda: FakePipeline()
+            r = await p.watch_video(url=BV, stream_id="s1", group_id="123")
+            self.assertTrue(r["success"])
+            r = await p.watch_video(url="https://www.youtube.com/watch?v=jNQXAC9IVRw", stream_id="s1", group_id="123")
+            self.assertFalse(r["success"])
+            self.assertIn("秒后", r["content"])
+
+        self._with_plugin(body, cooldown=60)
+
+    def test_startup_self_check(self):
+        async def body(p, ctx):
+            await p._ready
+            msgs = [m for _, m in p._issues]
+            self.assertFalse(any("watch.py" in m for m in msgs), msgs)  # 假脚本 --help 正常
+            self.assertTrue(any("claude" in m for m in msgs))  # 配了不存在的 claude.exe
+
+        self._with_plugin(body)
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_hide_for_unknown_and_disallowed(self):
+        streams = [
+            {"session_id": "allowed", "group_id": "123", "is_group_session": True},
+            {"session_id": "other", "group_id": "999", "is_group_session": True},
+        ]
+        tools = [{"type": "function", "function": {"name": "watch_video"}}, {"type": "function", "function": {"name": "reply"}}]
+
+        async def go():
+            p, ctx = make_plugin(self.tmp, streams=streams)
+            await p.on_load()
+            try:
+                await asyncio.sleep(0.05)  # 后台刷新会话映射
+                kw = {"session_id": "allowed", "tool_definitions": list(tools), "messages": ["m"]}
+                self.assertIsNone(await p.tool_scope_hook(**kw))
+                for sid in ("other", "unknown"):
+                    out = await p.tool_scope_hook(session_id=sid, tool_definitions=list(tools), messages=["m"])
+                    self.assertEqual(out["action"], "continue")
+                    mk = out["modified_kwargs"]
+                    self.assertEqual([t["function"]["name"] for t in mk["tool_definitions"]], ["reply"])
+                    self.assertEqual(mk["messages"], ["m"])  # 其它参数原样保留
+                    self.assertEqual(mk["session_id"], sid)
+                # 列表里没有 watch_video：不改动
+                self.assertIsNone(await p.tool_scope_hook(session_id="other", tool_definitions=[tools[1]]))
+            finally:
+                await p.on_unload()
+
+        run(go())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,115 @@
+# 验证记录：M0 实验 + M1 理解主链路
+
+日期：2026-11-14。环境：MaiBot 1.3.16，python-env 为 Python 3.12.10，maibot_sdk 2.17.0，Windows 11。
+
+本文分两部分：**已验证**（有命令、有结果）和**待人工验收**（需要装进运行中的实例或在群里实测）。插件尚未拷进 `plugins\`。
+
+---
+
+## 一、已验证
+
+### 1. 单元测试（离线，不发消息）
+
+```bash
+cd C:\CodeSpace\maibot-video-understanding
+"C:\Users\<user>\AppData\Roaming\MaiBotOneKeyDesktop\<instance>\python-env\python.exe" -B -m unittest discover -s tests
+```
+
+结果：**131 个测试全部通过**，用时约 13 秒。用 `-B` 运行，`plugin\` 里不会生成 `__pycache__`（有专门的测试检查这一点）。
+
+| 测试文件 | 覆盖 |
+|---|---|
+| `test_links.py`（36） | B站链接形态 17 例可处理 + 11 例拒绝；YouTube 14 例可处理 + 9 例拒绝；8 例仿冒域、端口、userinfo；07 调研报告第 5 节原本**未实跑**的抽取自测全部断言；卡片文本粘连（`链接: https://b23.tv/Tst0004[image]]`、全角括号、句号）；消息结构（卡片 payload、字符串形式的 additional_config、合并转发、回复、纯文本兜底）；短链解析（假 fetcher：多跳、相对跳转、8 种 SSRF 拒绝、不向非短链域发请求、跳转次数上限、网络错误包装、落地追踪参数不外泄、短链指向直播间） |
+| `test_watch_runner.py`（22） | 真实报告样例 `docs/fixtures/watch-report-youtube-short.md`（6 帧、6 段字幕）、CRLF、多行错误、探测无字幕、垃圾输入；分档边界；失败分类；argv（`--engine local`、`--cookies ""`、拒绝非 https）；环境（PATH 前置、去掉 `WATCH_ENGINE` 和 `MAIBOT_*`）；工具发现顺序；**用假 watch.py 子进程**驱动 WatchRunner：cwd、Cookie 副本只给 B站且用完即删、原文件不动、报告里目录外的帧被丢弃、info.json 只取白名单键、无报告、2 秒超时杀进程树、清理；自检 |
+| `test_understanding.py`（28） | 提示词随机边界（字幕里伪造的边界无效）、附图模式不暴露路径、截断；claude argv（`Read(<帧目录>/**)`、`dontAsk`、无帧时 `--tools ""`）；环境白名单（`ANTHROPIC_*`、各种 API key、Cookie 路径都不传）；输出解析；claude 后端（替换 run_process）：stdin 传提示词、无帧时用新建空目录作 cwd 且用完删除、`is_error`/超预算/空结果/超时都判失败、帧跨目录拒绝；internal 后端（假 llm + Pillow 生成的真 JPEG）：多图消息结构、视觉失败降级文字稿、RPC 异常、帧预算抽稀；自动回落顺序 |
+| `test_jobs_cache_access.py`（20） | 同键合并、排队上限、全局串行、等待超时不取消、后台订阅回灌（同流只一次、已完成立即回灌）、异常转失败、卸载时取消并通知；每日配额和冷却；回灌内容 ≤2800 字、失败也唤醒、append 失败仍 trigger；缓存大小写敏感键、TTL、损坏文件；白名单（空 = 全关）、会话映射、工具过滤 |
+| `test_pipeline.py`（9） | 假 watch.py + 假理解后端跑完整流程：短视频完整观看、30 分钟只听文字稿、2 小时只看简介（不调模型）、视频不存在、直播、超时、无报告、理解失败不写缓存；**每个场景结束后临时目录都清空** |
+| `test_plugin.py`（14） | 用 MaiBot 加载器的方式加载 `plugin.py`；**manifest 用宿主的 `PluginManifest` 模型校验通过**；默认配置 = 示例配置；群号可填数字；默认全关；同步成功后缓存命中；转后台 → 完成后 `context.append` + `proactive.trigger`；后台失败也回灌；msg_id 回查（回复 → 卡片）；最近消息从新到旧；直播间与无链接的明确反馈；冷却；启动自检；钩子对未知 / 不在白名单的会话隐藏 `watch_video`，其它参数原样保留 |
+| `test_probe_plugin.py`（2） | M0 探针插件离线冒烟 + manifest 校验 |
+
+宿主侧另外核对过（只读）：6 个能力名都在 `src/plugin_runtime/capabilities/registry.py` 里注册；`maisaka.planner.before_request` 的载荷是 `items / item_schema_version / tool_definitions / selected_history_count / built_message_count / selection_reason / session_id`，宿主在钩子之后用返回的 `tool_definitions` 替换候选工具（`src/maisaka/chat_loop_service.py:1256-1290`）。
+
+### 2. 真实端到端（插件目录之外，`tools/e2e_watch.py`）
+
+链路：分享文本 → 抽取 → 短链解析 → watch.py → claude CLI（haiku）→ 缓存。理解后端只用 claude_cli（internal 需要 MaiBot 进程内的 `ctx.llm`）。`--strip-path` 把子进程 PATH 精简成系统目录，模拟 MaiBot 进程里没有 yt-dlp / deno。
+
+| 输入 | 结果 |
+|---|---|
+| `https://youtu.be/jNQXAC9IVRw?si=…` | 成功。完整观看，12 帧 + 字幕，34.5 秒，$0.0023；临时目录无残留；第二次查询缓存命中 |
+| iOS 图文卡片文本 `[哔哩哔哩] 测试标题：已观看49.7万次 链接: https://b23.tv/Tst0005` | 成功。短链 0.6 秒解析为 `BV1xxxxxxxxx`；09:37 视频，12 帧 + 硅基流动转写，127.7 秒，$0.0036；无残留 |
+
+（本轮改动后的复跑结果见文末“复跑记录”。）
+
+### 3. M0 结论
+
+| 项 | 状态 | 结论 |
+|---|---|---|
+| M0-1 vlm 一次 12 张图 | **待人工验收** | 需要在 Runner 里调 `ctx.llm.generate`，探针插件已备好 |
+| M0-2 Runner 里调 watch.py、PATH 前置 | **Runner 外已验证**，Runner 内待验收 | `asyncio.create_subprocess_exec` 调 watch.py 正常。PATH 只留系统目录时，`discover_tools` 在 WinGet Packages 里找到 yt-dlp、ffmpeg / ffprobe（yt-dlp.FFmpeg 构建）、deno 并前置，端到端成功 |
+| M0-3 B站带 Cookie 的字幕轨 | **已验证** | 带 Cookie 时 B站有 `danmaku` 和 `ai-zh` 两条轨，但 watch 取元数据时用的是 `--no-write-subs`，而 yt-dlp 的 B站字幕是延迟获取的，所以 watch 看不到任何字幕轨，探测报告是 “fallback disabled; no captions available”。**不会误选弹幕轨**；B站视频一律走硅基流动转写。AI 字幕（`ai-zh`）可以留到 M4 再用 |
+| M0-4 YouTube 不带 B站 Cookie | **已验证** | `--cookies ""` 能屏蔽 `.env` 里配置的 jar：把 `WATCH_COOKIES_FILE` 指向不存在的路径，传空串的那次退出码 0 且拿到字幕；不传的那次在 yt-dlp `save_cookies` 处失败。插件只给 B站链接带 Cookie 副本 |
+| M0-5 `context.append` 进入下一轮 planner | **待人工验收** | 需要运行中的实例和一个群；探针在指定群注入一条中性标记（不发消息、不调 trigger），然后在 before_request 的 items 里找它 |
+| M0-6 planner 钩子写法生效 | **代码已核对**，实例内待验收 | 宿主代码确认用钩子返回的 `tool_definitions` 替换候选工具；探针用 EARLY 钩子加一个标记工具、LATE 钩子确认收到并删掉，验证钩子链在本实例生效 |
+| M0-7 claude CLI 子进程 | **Runner 外已验证**，Runner 内待验收 | 见下表 |
+
+M0-7 的实测（`tools/m0_claude_probe.py`，Runner 外）：
+
+| 情况 | 结果 |
+|---|---|
+| stdin 传提示词 | 正常 |
+| `--allowedTools "Read(<帧目录>/**)"` + `--permission-mode dontAsk` | 读帧目录外的文件被拒（`permission_denials` 有记录）；对照组用裸 `Read` 规则能读到目录外文件，说明测试本身有效 |
+| 无帧时 `--tools ""` | 正常，模型没有任何工具 |
+| 超时杀进程树 | 杀完无 claude.exe 残留 |
+| 12 帧 + 3 万字文字稿 | 12 秒，$0.006，13 轮 |
+| 网关不通 | 不设重试上限时会挂很久；设 `CLAUDE_CODE_MAX_RETRIES=2` 后 2.5 秒返回，`is_error=True`、`subtype="success"`、结果文本 “API Error: Connection refused…”，插件按失败处理并回落 internal |
+| 不存在的模型名 | 网关会回退到默认模型而不是报错（所以模型名写错不会被发现，配置里默认用 `haiku`） |
+
+### 4. 与 PLAN 的差异
+
+- `watch_video` 的 `timeout_ms` 用 180000 而不是 900000：工具 handler 本身最多等“自检 ≤20 秒 + 短链 ≤10 秒 + 同步预算 ≤100 秒”，超出就转后台，后台任务不占工具超时，所以没必要让 planner 最长挂 15 分钟。
+- claude CLI 增加了 `max_retries`（默认 2）配置：不加的话网关不通时 CLI 会长时间重试，自动回落形同虚设。
+- 链接抽取对多层转义的文本先扫“解码最彻底”的版本，避免 `&amp;p=2` 这类被当成没有分P。
+
+---
+
+## 二、待人工验收
+
+### A. M0 探针（需要装进实例，触发一次全体插件重启）
+
+`tools/m0_probe_plugin/` 是一次性探针插件（id `local.vu-m0-probe`），被测代码从本项目目录只读导入（不生成 .pyc）。加载 20 秒后自动跑：
+
+- M0-1：合成 12 张编号图，一次发给 `vlm` 槽位，要求按顺序读出编号；
+- M0-2：Runner 里定位工具、自检，并对一个 19 秒的 YouTube 视频完整跑一次 watch.py；
+- M0-7：Runner 里用 claude CLI 读这 12 张图 + 3 万字文字稿，再测 1 秒超时后有没有遗留进程；
+- M0-6：钩子链（在之后的任意一次 planner 请求里记录）；
+- M0-5：只有在 `config.toml` 的 `probe.target_group` 填了群号才跑：往该群上下文注入一行中性标记（不发消息），等该群下一次 planner 请求时检查标记是否在 items 里。
+
+结果写在 `data\plugins\local.vu-m0-probe\m0_results.json`（不含群号）并打日志 `[M0]`。跑完把探针目录删掉即可（又一次重启）。花费：claude 约 $0.01，vlm 一次调用，YouTube 下载约 1 MB。
+
+### B. M1 实机验收（PLAN §8）
+
+装入插件并在白名单群里：
+
+1. 纯链接、PC 分享文本、手机小程序卡片、iOS 图文卡片、YouTube 链接各一条，麦麦能说出只有看过才知道的内容。
+2. 30 分钟视频走后台，期间群聊不阻塞，完成后被唤醒并回应。
+3. 失效链接、直播间链接、超长视频都有明确且不编造的反馈。
+4. 不在白名单的群里 planner 看不到 `watch_video`。
+5. internal 后端：把 `understanding.backend` 临时改成 `internal`，确认 `vlm` 一次 12 帧能用（与 M0-1 重合）。
+
+### C. 安装前需要你决定
+
+- 是否把 `plugin\` 拷成 `MaiBot\plugins\local_video-understanding`（会重启全部插件约 30 秒）；是否先装 M0 探针。
+- 试运行开放哪一两个群：群号只写进插件的 `config.toml` 白名单，不写进文档和日志。
+
+---
+
+## 复跑记录
+
+2026-11-14，所有代码改动之后，`--strip-path` 复跑两条真实端到端：
+
+| 输入 | 结果 |
+|---|---|
+| `https://youtu.be/jNQXAC9IVRw?si=abc` | 成功。full 档，12 帧 + 字幕，31.2 秒，$0.0020；无残留；缓存命中 |
+| iOS 图文卡片文本（`b23.tv/Tst0005`） | 成功。短链 0.6 秒解析；full 档，12 帧 + 硅基流动转写，**520.2 秒**（上一次 127.7 秒），$0.0035；无残留；缓存命中 |
+
+B站这次慢了约 4 倍，日志里没有报错或重试，原因未定位（可能是 B站下载或硅基流动转写的网络波动）。在插件里这种情况会超过 45 秒同步预算转后台，仍在 900 秒总超时之内；实机验收时要留意 B站视频的实际耗时。

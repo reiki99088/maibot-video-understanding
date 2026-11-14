@@ -1,0 +1,47 @@
+# 视频理解插件（local.video-understanding）示例配置
+# 首次加载时 MaiBot 会按配置模型自动生成 config.toml；需要改动时可参照本文件。
+# 注意：本文件和日志里都不要写 API key、令牌、Cookie 内容。
+
+[plugin]
+enabled = true
+config_version = "1.0.0"   # 勿改
+
+[access]
+# 允许使用 watch_video 的 QQ 群号（字符串）。留空 = 对所有群关闭（默认）。
+# 例：allowed_groups = ["<群号1>", "<群号2>"]
+allowed_groups = []
+allow_private = false       # 私聊是否开放
+
+[watch]
+watch_script = "~/.agents/skills/watch/scripts/watch.py"
+extra_path_dirs = []        # 留空：自动从 PATH 与 WinGet 目录找 yt-dlp / ffmpeg / ffprobe / deno
+cookies_file = "~/.config/watch/www.bilibili.com_cookies.txt"  # 只用于 B站；每次复制一份到临时目录，用完即删
+max_frames = 12
+resolution = 512
+
+[limits]
+full_max_minutes = 15.0          # ≤15 分钟：画面 + 文字稿
+transcript_max_minutes = 60.0    # ≤60 分钟：只听文字稿；更长只看标题简介
+job_timeout_seconds = 900        # 单个视频总超时
+probe_timeout_seconds = 90
+sync_wait_seconds = 45           # 工具同步等待；超出转后台，看完回灌并唤醒 planner
+daily_quota = 30                 # 每天新看视频上限（缓存命中不计；0 = 不限）
+per_stream_cooldown_seconds = 60
+queue_size = 3
+cache_ttl_days = 30.0
+
+[understanding]
+backend = "auto"            # auto（先 claude CLI，失败回落 internal）| claude_cli | internal
+vision_task = "vlm"
+vision_model_name = ""
+text_task = "utils"
+max_tokens = 1500
+timeout_seconds = 300
+transcript_char_limit = 30000
+
+[claude_cli]
+executable = ""             # 留空：自动取 %LOCALAPPDATA%\Claude-3p\claude-code 下最新版本
+model = "haiku"
+timeout_seconds = 240
+max_budget_usd = 0.3
+max_retries = 2

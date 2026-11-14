@@ -1,0 +1,32 @@
+{
+  "manifest_version": 2,
+  "id": "local.vu-m0-probe",
+  "version": "0.1.0",
+  "name": "视频理解 M0 探针",
+  "description": "一次性验证插件：在 Runner 内验证 vlm 多图、watch.py / claude CLI 子进程、planner 钩子与 context.append。跑完即卸载。",
+  "author": {
+    "name": "local",
+    "url": "https://github.com/reiki99088"
+  },
+  "license": "Proprietary",
+  "urls": {
+    "repository": "https://github.com/reiki99088/maibot-video-understanding"
+  },
+  "host_application": {
+    "min_version": "1.3.16",
+    "max_version": "1.3.99"
+  },
+  "sdk": {
+    "min_version": "2.17.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [],
+  "capabilities": [
+    "llm.generate",
+    "chat.get_all_streams",
+    "maisaka.context.append"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN"
+  }
+}
