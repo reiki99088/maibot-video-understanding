@@ -88,7 +88,7 @@ def make_plugin(
     p = M.create_plugin()
     p.set_plugin_config(
         {
-            "plugin": {"enabled": True, "config_version": "1.2.0"},
+            "plugin": {"enabled": True, "config_version": "1.3.0"},
             "access": {"allowed_groups": list(groups), "allow_private": False},
             "watch": {"watch_script": str(FAKE_WATCH), "cookies_file": ""},
             "limits": {"sync_wait_seconds": sync_wait, "per_stream_cooldown_seconds": cooldown, "daily_quota": quota},
@@ -156,7 +156,8 @@ class LoadAndManifest(unittest.TestCase):
         self.assertEqual(cfg.claude_cli.model, "haiku")
         self.assertEqual(cfg.limits.sync_wait_seconds, 45)
         self.assertEqual((cfg.command.enabled, cfg.command.output, cfg.command.thumbnails), (True, "forward", 6))
-        self.assertEqual(cfg.plugin.config_version, "1.2.0")
+        self.assertEqual(cfg.plugin.config_version, "1.3.0")
+        self.assertEqual((cfg.limits.job_timeout_seconds, cfg.limits.download_retries), (1500, 1))
         self.assertEqual(cfg.command.detail_level, "standard")
         d = cfg.detail_length
         self.assertEqual(

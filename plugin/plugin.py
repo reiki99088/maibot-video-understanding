@@ -65,7 +65,7 @@ class PluginSection(PluginConfigBase):
     __ui_label__ = "插件"
     __ui_order__ = 0
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.2.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
+    config_version: str = Field(default="1.3.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
 
 
 class AccessSection(PluginConfigBase):
@@ -139,7 +139,8 @@ class LimitsSection(PluginConfigBase):
     __ui_order__ = 4
     full_max_minutes: float = Field(default=15.0, ge=1, le=120, description="不超过该时长：画面 + 文字稿完整观看")
     transcript_max_minutes: float = Field(default=60.0, ge=1, le=600, description="不超过该时长：只听文字稿；更长只看简介")
-    job_timeout_seconds: int = Field(default=900, ge=60, le=3600, description="单个视频处理总超时（秒）")
+    job_timeout_seconds: int = Field(default=1500, ge=60, le=3600, description="单个视频处理总超时（秒）；下载节点不稳定时一次下载就要五六分钟，留出重试的时间")
+    download_retries: int = Field(default=1, ge=0, le=3, description="下载因网络不稳定（超时、断连）失败时重试几次；403、412、已删除等不重试")
     probe_timeout_seconds: int = Field(default=90, ge=15, le=600, description="探测（取标题/时长）超时（秒）")
     sync_wait_seconds: int = Field(
         default=45, ge=0, le=100, description="工具同步等待预算（秒）；超出就转后台，看完再唤醒 planner"
@@ -413,6 +414,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             settings=PipelineSettings(
                 job_timeout_seconds=c.limits.job_timeout_seconds,
                 probe_timeout_seconds=c.limits.probe_timeout_seconds,
+                download_retries=c.limits.download_retries,
                 style=style,
                 thumbnails=c.command.thumbnails if detailed else 0,
                 frames=self._frame_density(style),

@@ -509,6 +509,16 @@ _HINTS = (
     ("Private video", "unavailable", "这是私密视频"),
     ("HTTP Error 404", "unavailable", "视频不存在（404）"),
     ("HTTP Error 412", "rate_limit", "B站风控拦截了请求（412），过一会儿再试"),
+    # 下载途中断连 / 超时：多半是 B站分到了不稳定的 P2P 加速节点（mcdn.bilivideo.cn），重新请求常会换节点
+    ("Read timed out", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("UNEXPECTED_EOF", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("Connection reset", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("ConnectionResetError", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("Connection aborted", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("Remote end closed connection", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("IncompleteRead", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("timed out", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
+    ("Giving up after", "network", "下载视频时网络不稳定（下载节点超时或断连）"),
 )
 
 

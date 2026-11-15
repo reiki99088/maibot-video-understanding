@@ -99,11 +99,44 @@ def main() -> int:
         print("\n".join(lines))
         return 1
 
+    # 下载失败：flaky 第一次网络错误、之后成功；netdown 一直网络错误；forbidden 一直 403（不该重试）
+    if mode in ("full", "transcript") and scenario in ("flaky", "netdown", "forbidden"):
+        counter = os.environ.get("FAKE_WATCH_COUNTER")
+        n = 0
+        if counter:
+            n = int(open(counter, encoding="utf-8").read() or 0) if os.path.exists(counter) else 0
+            with open(counter, "w", encoding="utf-8") as fh:
+                fh.write(str(n + 1))
+        if scenario != "flaky" or n == 0:
+            if scenario == "forbidden":
+                err = "ERROR: [BiliBili] x: Unable to download JSON metadata: HTTP Error 403: Forbidden"
+                hint = "  hint: No generic fix for a 403; update yt-dlp to its latest release and retry once."
+            else:
+                err = (
+                    "ERROR: [download] Got error: HTTPSConnectionPool(host='xy1x2x3x4xy.mcdn.bilivideo.cn', port=8082): "
+                    "Read timed out.. Giving up after 10 retries"
+                )
+                hint = "  hint: check the network"
+            print(f"[watch] Media unavailable: yt-dlp failed (exit 1): {err}", file=sys.stderr)
+            lines += [
+                "- **Result:** unavailable evidence",
+                "- **Transcript:** none",
+                "",
+                "## Unavailable evidence",
+                f"- Media unavailable: yt-dlp failed (exit 1): {err}",
+                hint,
+                "",
+                "---",
+                f"_Work dir: `{work}` — delete when done._",
+            ]
+            print("\n".join(lines))
+            return 1
+
     captions = scenario in ("short", "escape", "live")
     whisper = mode in ("full", "transcript") and not a.no_whisper
     has_tr = captions or (whisper and scenario == "long")
     frames: list[str] = []
-    if mode == "full" and scenario in ("short", "escape"):
+    if mode == "full" and scenario in ("short", "escape", "flaky"):
         fdir = os.path.join(work, "frames")
         os.makedirs(fdir, exist_ok=True)
         for i in range(3):

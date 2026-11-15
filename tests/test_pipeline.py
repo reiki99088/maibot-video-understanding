@@ -175,6 +175,53 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNotNone(run(self.cache.get(P.cache_key(ref.key_str, "detail", "brief"))))
         self.assertIsNone(run(self.cache.get(P.cache_key(ref.key_str, "detail", "standard"))))
 
+    def _go_counted(self, scenario, retries):
+        counter = self.tmp / "attempts.txt"
+        counter.unlink(missing_ok=True)
+        os.environ["FAKE_WATCH_COUNTER"] = str(counter)
+        self.addCleanup(os.environ.pop, "FAKE_WATCH_COUNTER", None)
+        os.environ["FAKE_WATCH_SCENARIO"] = scenario
+        backend = RecordingBackend()
+        pipe = self._pipeline(backend, job_timeout=600)  # 总时限够重试
+        pipe.settings.download_retries = retries
+        ref = L.classify_url(BV)
+        with self.assertLogs("plugin.local.video-understanding.pipeline", level="INFO") as logs:
+            out = run(pipe.process(ref, ""))
+        runs = self.tmp / "runs"
+        self.assertEqual(list(runs.iterdir()) if runs.exists() else [], [], "临时目录必须清理干净")
+        return out, int(counter.read_text(encoding="utf-8")), "\n".join(logs.output)
+
+    def test_network_failure_retried(self):
+        out, attempts, logs = self._go_counted("flaky", 1)
+        self.assertTrue(out.ok, out.content)
+        self.assertEqual(attempts, 2)  # 第一次网络错误，重试一次成功
+        self.assertEqual(out.record["download_retries"], 1)
+        self.assertEqual(out.record["frame_count"], 3)
+        self.assertIn("第 1 次重试", logs)
+        self.assertIn("下载重试=1", logs)
+
+    def test_network_failure_gives_up(self):
+        out, attempts, _ = self._go_counted("netdown", 1)
+        self.assertFalse(out.ok)
+        self.assertEqual((attempts, out.error_kind), (2, "network"))  # 只重试一次
+        self.assertIn("网络不稳定", out.reason)
+        out, attempts, _ = self._go_counted("netdown", 0)
+        self.assertEqual(attempts, 1)  # 配置为 0：不重试
+
+    def test_forbidden_not_retried(self):
+        out, attempts, _ = self._go_counted("forbidden", 3)
+        self.assertFalse(out.ok)
+        self.assertEqual((attempts, out.error_kind), (1, "forbidden"))
+
+    def test_no_retry_when_time_is_short(self):
+        os.environ["FAKE_WATCH_SCENARIO"] = "netdown"
+        counter = self.tmp / "attempts.txt"
+        os.environ["FAKE_WATCH_COUNTER"] = str(counter)
+        self.addCleanup(os.environ.pop, "FAKE_WATCH_COUNTER", None)
+        out = run(self._pipeline(RecordingBackend(), job_timeout=60).process(L.classify_url(BV), ""))
+        self.assertFalse(out.ok)
+        self.assertEqual(int(counter.read_text(encoding="utf-8")), 1)  # 总时限只剩不到 120 秒：不重试
+
     def test_cache_key_and_pick_thumbnails(self):
         self.assertEqual(P.cache_key("bilibili:BV1:p1"), "bilibili:BV1:p1")
         self.assertEqual(P.cache_key("bilibili:BV1:p1", "detail"), "bilibili:BV1:p1#detail-standard")

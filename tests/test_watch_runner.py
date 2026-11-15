@@ -122,6 +122,13 @@ class TiersAndHints(unittest.TestCase):
             ("Cannot run yt-dlp (FileNotFoundError)", "missing_tool"),
             ("Deno/EJS runtime missing", "js_runtime"),
             ("锟斤拷乱码", "unknown"),
+            # 实测的 B站 P2P 节点报错（2026-11-15）
+            ("[download] Got error: HTTPSConnectionPool(host='xy1x2xy.mcdn.bilivideo.cn', port=8082): Read timed out.. Giving up after 10 retries", "network"),
+            ("[download] Got error: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1085)", "network"),
+            ("ConnectionResetError(10054, '远程主机强迫关闭了一个现有的连接。')", "network"),
+            # 具体原因优先于笼统的"重试后放弃"
+            ("HTTP Error 403: Forbidden ... Giving up after 3 retries\n  hint: No generic fix for a 403", "forbidden"),
+            ("HTTP Error 412 Giving up after 10 retries", "rate_limit"),
         ]
         for stderr, kind in cases:
             with self.subTest(stderr=stderr):

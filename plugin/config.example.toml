@@ -4,7 +4,7 @@
 
 [plugin]
 enabled = true
-config_version = "1.2.0"   # 勿改
+config_version = "1.3.0"   # 勿改
 
 [access]
 # 允许使用 watch_video 的 QQ 群号（字符串）。留空 = 对所有群关闭（默认）。
@@ -31,7 +31,8 @@ detail_max = 40
 [limits]
 full_max_minutes = 15.0          # ≤15 分钟：画面 + 文字稿
 transcript_max_minutes = 60.0    # ≤60 分钟：只听文字稿；更长只看标题简介
-job_timeout_seconds = 900        # 单个视频总超时
+job_timeout_seconds = 1500       # 单个视频总超时；下载节点不稳定时一次下载就要五六分钟，留出重试的时间
+download_retries = 1             # 下载因网络不稳定（超时、断连）失败时重试几次；403、412、已删除等不重试
 probe_timeout_seconds = 90
 sync_wait_seconds = 45           # 工具同步等待；超出转后台，看完回灌并唤醒 planner
 daily_quota = 30                 # 每天新看视频上限（缓存命中不计；0 = 不限）

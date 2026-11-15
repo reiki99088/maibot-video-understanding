@@ -106,7 +106,7 @@ planner 调 watch_video(url / msg_id / question)
 
 ## 配置
 
-首次加载会生成 `config.toml`，各项说明见 [config.example.toml](config.example.toml)。配置版本 1.1.0 起用 `[frames]` 取代了原来的 `watch.max_frames`（固定 12）；1.2.0 加了 `command.detail_level` 和 `[detail_length]`。宿主升级旧配置时会保留群白名单等已有设置，删掉已移除的项，新项取默认值。重点：
+首次加载会生成 `config.toml`，各项说明见 [config.example.toml](config.example.toml)。配置版本 1.1.0 起用 `[frames]` 取代了原来的 `watch.max_frames`（固定 12）；1.2.0 加了 `command.detail_level` 和 `[detail_length]`；1.3.0 把 `limits.job_timeout_seconds` 默认从 900 改成 1500、加了 `limits.download_retries`（已安装的配置里填过的 900 升级时会保留，要手动改）。宿主升级旧配置时会保留群白名单等已有设置，删掉已移除的项，新项取默认值。重点：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
@@ -115,6 +115,8 @@ planner 调 watch_video(url / msg_id / question)
 | `limits.sync_wait_seconds` | 45 | 同步等待预算，超出转后台 |
 | `limits.daily_quota` | 30 | 每天新看视频上限（缓存命中不计） |
 | `limits.per_stream_cooldown_seconds` | 60 | 同一聊天两次新观看的最小间隔 |
+| `limits.job_timeout_seconds` | 1500 | 单个视频处理总时限（含重试）。B站分到不稳定的下载节点时一次下载就要五六分钟 |
+| `limits.download_retries` | 1 | 下载因网络不稳定（读超时、断连）失败时重试几次；重新请求常会换到别的节点。403、412、已删除等不重试，总时限只剩不到 120 秒也不重试 |
 | `frames.brief_per_minute` / `brief_min` / `brief_max` | 3 / 8 / 20 | 自主观看的抽帧密度与上下限 |
 | `frames.detail_per_minute` / `detail_min` / `detail_max` | 5 / 12 / 40 | `/watch` 的抽帧密度与上下限 |
 | `understanding.backend` | `auto` | `auto` / `claude_cli` / `internal` |

@@ -59,6 +59,7 @@ TIER_LABELS = {
     "metadata": "只看了标题、简介和现成字幕（视频太长）",
 }
 CONTENT_MAX_CHARS = 2800
+RETRY_MIN_SECONDS = 120.0  # 总时限只剩这么多时不再重试下载（重试一次通常要几分钟）
 
 
 @dataclass
@@ -69,6 +70,7 @@ class PipelineSettings:
     thumbnails: int = 0  # detail 时随记录保存几张缩略图（清理临时目录前编码）
     frames: FrameDensity = field(default_factory=FrameDensity)  # 按时长定抽帧上限（简版、详细版各一套）
     detail_level: str = DEFAULT_LEVEL  # 详细版的篇幅档位（决定缓存键；目标字数由理解层按素材量算）
+    download_retries: int = 1  # 下载因网络不稳定失败时重试几次（403、412、已删除等不重试）
 
 
 def cache_key(ref_key: str, style: str = STYLE_BRIEF, level: str = DEFAULT_LEVEL) -> str:
@@ -209,16 +211,19 @@ class VideoPipeline:
             )
             main: WatchReport = rep
             budget = 0
+            retried = 0
             if tier == "full":
                 budget = frame_budget(rep.duration_s, self.settings.frames)
-                full = await runner.run("full", ref.url, ref.platform, timeout=remaining(), max_frames=budget)
+                full, retried = await self._run_retrying(
+                    runner, "full", ref, remaining, lambda r: r.has_frames or r.has_transcript, max_frames=budget
+                )
                 if full.report.has_frames or full.report.has_transcript:
                     main = full.report
                 elif not rep.has_transcript:
                     kind, hint = failure_hint(full.report, full.process.stderr)
                     return self._fail(ref, hint, kind, title)
             elif tier == "transcript" and not rep.has_transcript:
-                tr = await runner.run("transcript", ref.url, ref.platform, timeout=remaining())
+                tr, retried = await self._run_retrying(runner, "transcript", ref, remaining, lambda r: r.has_transcript)
                 if tr.report.has_transcript:
                     main = tr.report
                 else:
@@ -257,6 +262,7 @@ class VideoPipeline:
                 "transcript_truncated": truncated,
                 "frame_count": len(main.frames) if saw else 0,
                 "frame_budget": budget,
+                "download_retries": retried,
                 "summary": summary,
                 "style": self.settings.style,
                 "question": question if self.settings.style == STYLE_DETAIL else "",
@@ -277,13 +283,14 @@ class VideoPipeline:
                 except OSError as exc:
                     logger.warning("写缓存失败：%s", exc)
             logger.info(
-                "视频理解完成 %s tier=%s evidence=%s 帧=%d/%d%s backend=%s 用时=%.0fs%s",
+                "视频理解完成 %s tier=%s evidence=%s 帧=%d/%d%s%s backend=%s 用时=%.0fs%s",
                 ref.key_str,
                 tier,
                 main.evidence,
                 len(main.frames),
                 budget,
                 (f" 篇幅={plan.level} 素材={plan.material.total}字 目标={plan.target}字 实际={len(summary)}字" if plan else ""),
+                (f" 下载重试={retried}" if retried else ""),
                 backend,
                 record["elapsed_s"],
                 ("；" + "；".join(notes)) if notes else "",
@@ -301,6 +308,31 @@ class VideoPipeline:
             ok = await runner.cleanup()
             if not ok:
                 logger.warning("临时目录没能删干净：%s（下次加载时会再清理）", runner.run_dir.name)
+
+    async def _run_retrying(
+        self,
+        runner: WatchRunner,
+        mode: str,
+        ref: VideoRef,
+        remaining: Callable[[], float],
+        ok: Callable[[WatchReport], bool],
+        **kw: Any,
+    ) -> tuple[Any, int]:
+        """跑一次 watch.py；没拿到需要的东西、且失败属于网络不稳定时重试（重新请求常会换下载节点）。
+
+        返回 ``(最后一次的结果, 重试了几次)``。总时限不够时不重试。
+        """
+        attempt = 0
+        while True:
+            res = await runner.run(mode, ref.url, ref.platform, timeout=remaining(), **kw)
+            if ok(res.report):
+                return res, attempt
+            kind, _ = failure_hint(res.report, res.process.stderr)
+            left = remaining()
+            if kind != "network" or attempt >= max(0, int(self.settings.download_retries)) or left < RETRY_MIN_SECONDS:
+                return res, attempt
+            attempt += 1
+            logger.info("下载时网络不稳定，%s 第 %d 次重试（%s，总时限还剩 %.0f 秒）", ref.key_str, attempt, mode, left)
 
     def _encode_thumbs(self, frames: list[FrameInfo]) -> list[dict[str, str]]:
         out = []
