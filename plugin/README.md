@@ -111,6 +111,15 @@ planner 调 watch_video(url / msg_id / question)
 
 不在白名单里的会话，`watch_video` 会在 planner 请求前从工具列表里被移除（`maisaka.planner.before_request` 钩子）；即使被调用，handler 也会再拒绝一次。
 
+### 引用一条视频消息
+
+宿主给 planner 的消息只带被引用消息的编号（`<message … quote="编号">`），不带内容；原消息一旦被上下文压缩掉，planner 就不知道引用的是个视频，会去调查看转发消息之类的工具然后说找不到。
+同一个钩子在**开放的会话**里会补上这块：找出最近 6 条带引用的消息，按编号查被引用的消息（每次最多新查 3 条、并行、每条限时 0.8 秒；查过的记住，失败的 2 分钟后再试），里面有 B站 / YouTube 视频、且链接不在这次的上下文里时，在引用它的那条消息末尾追加一行：
+
+> [视频理解插件提示] 这条消息引用的消息（msg_id=…）里有B站视频《…》（链接）。想知道视频内容，可以调用 watch_video 并把 msg_id 填 …。这行是插件补充的，不是群友说的话。
+
+只改这一条消息，其它消息的缓存复用不受影响；这次的工具列表里没有 `watch_video` 时不补。超过 12 位、被宿主显示成哈希别名的编号查不了，跳过。`watch_video` 的说明里也写了“引用的消息把 quote 里的编号填进 msg_id”。
+
 ## 日志与隐私
 
 - 日志只记视频键（如 `bilibili:BV…:p1`）、档位、依据、后端、用时，不记群号、QQ号、Cookie、令牌、短链落地页的追踪参数。
@@ -121,7 +130,7 @@ planner 调 watch_video(url / msg_id / question)
 
 | 文件 | 内容 |
 |---|---|
-| `plugin.py` | 配置模型、`watch_video` 工具、`/watch` 指令与发送、隐藏工具的钩子、生命周期与自检 |
+| `plugin.py` | 配置模型、`watch_video` 工具、`/watch` 指令与发送、planner 钩子（隐藏工具、引用提示）、生命周期与自检 |
 | `detail.py` | `/watch` 的指令解析、详细解读分节、合并转发节点、HTML 卡片、纯文本分条 |
 | `links.py` | 链接抽取、分类、规范化、短链解析（防 SSRF） |
 | `watch_runner.py` | 工具定位、watch.py 子进程（超时杀进程树）、报告解析、分档、失败分类、清理 |
@@ -130,6 +139,7 @@ planner 调 watch_video(url / msg_id / question)
 | `jobs.py` | 任务去重、并发闸门、同步等待、后台回灌、限额 |
 | `result_cache.py` | 理解结果缓存 |
 | `access.py` | 群白名单与会话映射 |
+| `quote_hint.py` | 引用提示：找出带引用的消息、生成提示、追加到消息末尾 |
 
 ## 后续（M2 / M3 预留）
 
