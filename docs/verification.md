@@ -1,4 +1,4 @@
-# 验证记录：M0 实验 + M1 理解主链路
+# 验证记录：M0 实验 + M1 理解主链路 + /watch 指令
 
 日期：2026-11-14。环境：MaiBot 1.3.16，python-env 为 Python 3.12.10，maibot_sdk 2.17.0，Windows 11。
 
@@ -15,19 +15,26 @@ cd C:\CodeSpace\maibot-video-understanding
 "C:\Users\<user>\AppData\Roaming\MaiBotOneKeyDesktop\<instance>\python-env\python.exe" -B -m unittest discover -s tests
 ```
 
-结果：**131 个测试全部通过**，用时约 13 秒。用 `-B` 运行，`plugin\` 里不会生成 `__pycache__`（有专门的测试检查这一点）。
+结果：**165 个测试全部通过**，用时约 21 秒（2026-11-15，加入 /watch 指令与图文卡片版式后）。用 `-B` 运行，`plugin\` 里不会生成 `__pycache__`（有专门的测试检查这一点）。
 
 | 测试文件 | 覆盖 |
 |---|---|
 | `test_links.py`（36） | B站链接形态 17 例可处理 + 11 例拒绝；YouTube 14 例可处理 + 9 例拒绝；8 例仿冒域、端口、userinfo；07 调研报告第 5 节原本**未实跑**的抽取自测全部断言；卡片文本粘连（`链接: https://b23.tv/Tst0004[image]]`、全角括号、句号）；消息结构（卡片 payload、字符串形式的 additional_config、合并转发、回复、纯文本兜底）；短链解析（假 fetcher：多跳、相对跳转、8 种 SSRF 拒绝、不向非短链域发请求、跳转次数上限、网络错误包装、落地追踪参数不外泄、短链指向直播间） |
 | `test_watch_runner.py`（22） | 真实报告样例 `docs/fixtures/watch-report-youtube-short.md`（6 帧、6 段字幕）、CRLF、多行错误、探测无字幕、垃圾输入；分档边界；失败分类；argv（`--engine local`、`--cookies ""`、拒绝非 https）；环境（PATH 前置、去掉 `WATCH_ENGINE` 和 `MAIBOT_*`）；工具发现顺序；**用假 watch.py 子进程**驱动 WatchRunner：cwd、Cookie 副本只给 B站且用完即删、原文件不动、报告里目录外的帧被丢弃、info.json 只取白名单键、无报告、2 秒超时杀进程树、清理；自检 |
-| `test_understanding.py`（28） | 提示词随机边界（字幕里伪造的边界无效）、附图模式不暴露路径、截断；claude argv（`Read(<帧目录>/**)`、`dontAsk`、无帧时 `--tools ""`）；环境白名单（`ANTHROPIC_*`、各种 API key、Cookie 路径都不传）；输出解析；claude 后端（替换 run_process）：stdin 传提示词、无帧时用新建空目录作 cwd 且用完删除、`is_error`/超预算/空结果/超时都判失败、帧跨目录拒绝；internal 后端（假 llm + Pillow 生成的真 JPEG）：多图消息结构、视觉失败降级文字稿、RPC 异常、帧预算抽稀；自动回落顺序 |
+| `test_understanding.py`（33） | 提示词随机边界（字幕里伪造的边界无效）、附图模式不暴露路径、截断；claude argv（`Read(<帧目录>/**)`、`dontAsk`、无帧时 `--tools ""`）；环境白名单（`ANTHROPIC_*`、各种 API key、Cookie 路径都不传）；输出解析；claude 后端（替换 run_process）：stdin 传提示词、无帧时用新建空目录作 cwd 且用完删除、`is_error`/超预算/空结果/超时都判失败、帧跨目录拒绝；internal 后端（假 llm + Pillow 生成的真 JPEG）：多图消息结构、视觉失败降级文字稿、RPC 异常、帧预算抽稀；自动回落顺序；详细版提示词（固定小标题、无画面 / 无提问时的分支、简版不受影响、internal 透传 style 与 max_tokens）；缩略图编码（480 边长、坏图返回 None） |
 | `test_jobs_cache_access.py`（20） | 同键合并、排队上限、全局串行、等待超时不取消、后台订阅回灌（同流只一次、已完成立即回灌）、异常转失败、卸载时取消并通知；每日配额和冷却；回灌内容 ≤2800 字、失败也唤醒、append 失败仍 trigger；缓存大小写敏感键、TTL、损坏文件；白名单（空 = 全关）、会话映射、工具过滤 |
-| `test_pipeline.py`（9） | 假 watch.py + 假理解后端跑完整流程：短视频完整观看、30 分钟只听文字稿、2 小时只看简介（不调模型）、视频不存在、直播、超时、无报告、理解失败不写缓存；**每个场景结束后临时目录都清空** |
-| `test_plugin.py`（14） | 用 MaiBot 加载器的方式加载 `plugin.py`；**manifest 用宿主的 `PluginManifest` 模型校验通过**；默认配置 = 示例配置；群号可填数字；默认全关；同步成功后缓存命中；转后台 → 完成后 `context.append` + `proactive.trigger`；后台失败也回灌；msg_id 回查（回复 → 卡片）；最近消息从新到旧；直播间与无链接的明确反馈；冷却；启动自检；钩子对未知 / 不在白名单的会话隐藏 `watch_video`，其它参数原样保留 |
+| `test_pipeline.py`（11） | 假 watch.py + 假理解后端跑完整流程：短视频完整观看、30 分钟只听文字稿、2 小时只看简介（不调模型）、视频不存在、直播、超时、无报告、理解失败不写缓存；**每个场景结束后临时目录都清空**；详细版单独缓存（`#detail`）、记录问题与缩略图、缩略图均匀挑选 |
+| `test_plugin.py`（25） | 用 MaiBot 加载器的方式加载 `plugin.py`；**manifest 用宿主的 `PluginManifest` 模型校验通过**；默认配置 = 示例配置；群号可填数字；默认全关；同步成功后缓存命中；转后台 → 完成后 `context.append` + `proactive.trigger`；后台失败也回灌；msg_id 回查（回复 → 卡片）；最近消息从新到旧；直播间与无链接的明确反馈；冷却；启动自检；钩子对未知 / 不在白名单的会话隐藏 `watch_video`，其它参数原样保留；**/watch 指令**（假 ctx 记录每次能力调用）：未开放的群和「不在开头的 /watch」不拦截也不回复、配置关闭、帮助、成功路径（先回「开始看」→ 合并转发 → 记进上下文且不唤醒）、详细版缓存命中直接发且工具也能复用、换问题重新看、失败提示、合并转发失败回落纯文本、合并转发超时不回落（防重复）、图片模式与渲染失败回落、回复卡片再发 /watch、找不到视频、冷却 |
+| `test_detail.py`（16） | 指令解析（回复前缀、@提及、引用里的 /watch 不误触发、`/watchlist` 不算）、宿主正则、参数拆分（分享标题不算提问）、按【小标题】分节（散文并进概述、去 Markdown）、分块、开头信息、合并转发节点（截图节点、长节拆分编号）、纯文本最多 4 条、卡片 HTML 全部转义且不引用外部资源、卡片版式（封面图、截图按时间点配进时间线且不重复、配不上的按时间排进画面细节图廊、关键信息小标签、问答框、无截图时的渐变封面）、上下文备注 ≤2800 字 |
 | `test_probe_plugin.py`（2） | M0 探针插件离线冒烟 + manifest 校验 |
 
-宿主侧另外核对过（只读）：6 个能力名都在 `src/plugin_runtime/capabilities/registry.py` 里注册；`maisaka.planner.before_request` 的载荷是 `items / item_schema_version / tool_definitions / selected_history_count / built_message_count / selection_reason / session_id`，宿主在钩子之后用返回的 `tool_definitions` 替换候选工具（`src/maisaka/chat_loop_service.py:1256-1290`）。
+宿主侧另外核对过（只读）：
+
+- /watch 用到的指令组件：宿主用 `re.search` 在 `processed_plain_text` 上匹配指令，命中后在 planner 之前执行；插件返回 `(成功, 文本, 拦截)`，返回的文本**只写日志、不会发到群里**，所以「开始看」和结果都由插件自己调 `send.*` 发；RPC 默认等 60 秒，所以 handler 只校验就转后台（`src/chat/message_receive/bot.py:283-397`、`src/plugin_runtime/component_query.py:475-560`）。
+- `send.forward` 的节点格式是 `{nickname, user_id, segments:[{type:text|image, content}]}`，图片 content 是 base64（`src/plugin_runtime/capabilities/core.py:569-640`）；本实例已装的贴吧搬运插件在用合并转发。
+- `render.html2png`：`bot_config.toml` 的 `[plugin_runtime.render]` 已开启，python-env 装有 Playwright，本机有 Chromium；另有 3 个已装插件在用它出图。SDK 的 `ctx.render.html2png` 包装不收 RPC 超时（默认 30 秒），插件改用 `call_capability(..., timeout_ms=55000)`。
+
+M1 部分：6 个能力名都在 `src/plugin_runtime/capabilities/registry.py` 里注册；`maisaka.planner.before_request` 的载荷是 `items / item_schema_version / tool_definitions / selected_history_count / built_message_count / selection_reason / session_id`，宿主在钩子之后用返回的 `tool_definitions` 替换候选工具（`src/maisaka/chat_loop_service.py:1256-1290`）。
 
 ### 2. 真实端到端（插件目录之外，`tools/e2e_watch.py`）
 
@@ -39,6 +46,13 @@ cd C:\CodeSpace\maibot-video-understanding
 | iOS 图文卡片文本 `[哔哩哔哩] 测试标题：已观看49.7万次 链接: https://b23.tv/Tst0005` | 成功。短链 0.6 秒解析为 `BV1xxxxxxxxx`；09:37 视频，12 帧 + 硅基流动转写，127.7 秒，$0.0036；无残留 |
 
 （本轮改动后的复跑结果见文末“复跑记录”。）
+
+/watch 详细版（`--detail --out <目录> --render`，2026-11-15）：
+
+| 输入 | 结果 |
+|---|---|
+| 一个 05:54 的 B站萌宠视频 | 成功。full 档，12 帧 + 硅基流动转写，105.8 秒，$0.0062；详细解读 2314 字，按【概述】【内容时间线】（11 段带时间点）【画面细节】【关键信息】分节，画面细节里有只看画面才知道的信息（监控水印时间、房间布置、猫的毛色）；合并转发 6 个节点 + 4 张截图（每张约 36 KB base64）；用本机 Playwright 按宿主同样的方式渲染卡片，1080×4145 PNG，约 1.5 MB，排版正常；无残留；详细版缓存命中 |
+| 同一视频，图文穿插的新卡片版式 | 复跑时 B站返回限流（短时间内第三次下载同一视频；插件按 `rate_limit` 明确报失败，480 秒，无残留），没有继续请求。改用上一次真实结果离线渲染（`tools/render_card.py`）：1080×5822，约 1.8 MB；3 张截图分别配到 01:50 / 03:19 / 04:56 三段时间线下，与画面内容对得上。另用构造数据渲染了“无截图”（渐变封面）和“截图多于时间线”（多余截图按时间排进图廊）两种情况 |
 
 ### 3. M0 结论
 
@@ -95,6 +109,14 @@ M0-7 的实测（`tools/m0_claude_probe.py`，Runner 外）：
 3. 失效链接、直播间链接、超长视频都有明确且不编造的反馈。
 4. 不在白名单的群里 planner 看不到 `watch_video`。
 5. internal 后端：把 `understanding.backend` 临时改成 `internal`，确认 `vlm` 一次 12 帧能用（与 M0-1 重合）。
+
+### B2. /watch 指令实机验收
+
+1. 白名单群里：`/watch 链接`、回复一条 B站小程序卡片再发 `/watch`、只发 `/watch`，都先收到「开始看」，看完收到一条合并转发，点开有截图和分节正文；planner 没有额外回复。
+2. 合并转发在 QQ 手机端和电脑端都能正常展开（NapCat 对插件合并转发里的 base64 图片）。
+3. 把 `command.output` 改成 `image`：收到一张长图卡片，手机上看清楚不清楚。
+4. 发完后在群里问「刚才那个视频里……」，麦麦能接上（上下文里的「[视频详解·已发到群里]」）。
+5. 非白名单群发 `/watch`：没有任何反应，planner 照常处理这条消息。
 
 ### C. 安装前需要你决定
 

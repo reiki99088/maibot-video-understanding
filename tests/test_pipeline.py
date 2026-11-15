@@ -56,22 +56,24 @@ class PipelineTests(unittest.TestCase):
         else:
             os.environ["FAKE_WATCH_SCENARIO"] = self._old
 
-    def _pipeline(self, backend, job_timeout=120):
+    def _pipeline(self, backend, job_timeout=120, style="brief", thumbnails=0):
         ws = W.WatchSettings(watch_script=str(FAKE_WATCH), python_exe=sys.executable, cookies_file="")
         return P.VideoPipeline(
             watch_settings=ws,
-            settings=P.PipelineSettings(job_timeout_seconds=job_timeout, probe_timeout_seconds=60),
+            settings=P.PipelineSettings(
+                job_timeout_seconds=job_timeout, probe_timeout_seconds=60, style=style, thumbnails=thumbnails
+            ),
             runs_root=str(self.tmp / "runs"),
             tools=lambda: {},
             understander=U.Understander(U.UnderstandingSettings(backend="claude_cli"), claude=backend),
             cache=self.cache,
         )
 
-    def _go(self, scenario, backend=None, question="", url=BV, job_timeout=120):
+    def _go(self, scenario, backend=None, question="", url=BV, job_timeout=120, **kw):
         os.environ["FAKE_WATCH_SCENARIO"] = scenario
         backend = backend or RecordingBackend()
         ref = L.classify_url(url)
-        out = run(self._pipeline(backend, job_timeout).process(ref, question))
+        out = run(self._pipeline(backend, job_timeout, **kw).process(ref, question))
         runs = self.tmp / "runs"
         self.assertEqual(list(runs.iterdir()) if runs.exists() else [], [], "临时目录必须清理干净")
         return out, backend, ref
@@ -135,6 +137,28 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(out.ok)
         self.assertEqual(out.error_kind, "understanding")
         self.assertIsNone(run(self.cache.get(ref.key_str)))
+
+    def test_detail_style_separate_cache(self):
+        out, b, ref = self._go("short", question="猫叫什么", style="detail", thumbnails=2)
+        self.assertTrue(out.ok, out.content)
+        rec = out.record
+        self.assertEqual((rec["style"], rec["question"]), ("detail", "猫叫什么"))
+        self.assertEqual(rec["thumbs"], [])  # 假帧不是真图片：编码失败的跳过
+        self.assertIsNone(run(self.cache.get(ref.key_str)))
+        self.assertEqual(run(self.cache.get(P.cache_key(ref.key_str, "detail")))["style"], "detail")
+        # 简版不带缩略图、不记问题
+        out, _, _ = self._go("short", question="q")
+        self.assertEqual((out.record["style"], out.record["question"]), ("brief", ""))
+        self.assertNotIn("thumbs", out.record)
+
+    def test_cache_key_and_pick_thumbnails(self):
+        self.assertEqual(P.cache_key("bilibili:BV1:p1"), "bilibili:BV1:p1")
+        self.assertEqual(P.cache_key("bilibili:BV1:p1", "detail"), "bilibili:BV1:p1#detail")
+        frames = [W.FrameInfo(f"f{i}", f"00:{i:02d}", "uniform") for i in range(12)]
+        picked = P.pick_thumbnails(frames, 4)
+        self.assertEqual([f.path for f in picked], ["f1", "f4", "f7", "f10"])
+        self.assertEqual(P.pick_thumbnails(frames[:3], 4), frames[:3])
+        self.assertEqual(P.pick_thumbnails(frames, 0), [])
 
     def test_render_content_limits(self):
         rec = {

@@ -18,10 +18,26 @@ from typing import Any, Callable, Optional
 from .jobs import JobOutcome
 from .links import VideoRef, platform_label
 from .result_cache import ResultCache
-from .understanding import Understander, UnderstandingError, VideoMeta, clamp_summary
-from .watch_runner import WatchError, WatchReport, WatchRunner, WatchSettings, choose_tier, failure_hint
+from .understanding import (
+    STYLE_BRIEF,
+    STYLE_DETAIL,
+    Understander,
+    UnderstandingError,
+    VideoMeta,
+    clamp_summary,
+    encode_thumbnail,
+)
+from .watch_runner import FrameInfo, WatchError, WatchReport, WatchRunner, WatchSettings, choose_tier, failure_hint
 
-__all__ = ["PipelineSettings", "VideoPipeline", "render_content", "render_failure", "TIER_LABELS"]
+__all__ = [
+    "PipelineSettings",
+    "VideoPipeline",
+    "render_content",
+    "render_failure",
+    "cache_key",
+    "pick_thumbnails",
+    "TIER_LABELS",
+]
 
 logger = logging.getLogger("plugin.local.video-understanding.pipeline")
 
@@ -37,6 +53,23 @@ CONTENT_MAX_CHARS = 2800
 class PipelineSettings:
     job_timeout_seconds: float = 900.0
     probe_timeout_seconds: float = 90.0
+    style: str = STYLE_BRIEF  # brief：给 planner；detail：/watch 指令的详细解读
+    thumbnails: int = 0  # detail 时随记录保存几张缩略图（清理临时目录前编码）
+
+
+def cache_key(ref_key: str, style: str = STYLE_BRIEF) -> str:
+    """简版与详细版分开缓存：详细版的键加 ``#detail`` 后缀。"""
+    return ref_key if style != STYLE_DETAIL else f"{ref_key}#detail"
+
+
+def pick_thumbnails(frames: list[FrameInfo], n: int) -> list[FrameInfo]:
+    """在帧序列里均匀挑 ``n`` 张（含首尾附近），保持时间顺序。"""
+    if n <= 0 or not frames:
+        return []
+    if len(frames) <= n:
+        return list(frames)
+    step = len(frames) / n
+    return [frames[min(len(frames) - 1, int(step * i + step / 2))] for i in range(n)]
 
 
 def _clock(sec: Optional[float]) -> str:
@@ -125,6 +158,7 @@ class VideoPipeline:
         self.cache = cache
 
     async def process(self, ref: VideoRef, question: str = "") -> JobOutcome:
+        """处理一个视频。简版还是详细版由 ``settings.style`` 决定（插件按用途各建一个流水线）。"""
         started = time.monotonic()
         deadline = started + float(self.settings.job_timeout_seconds)
 
@@ -204,13 +238,17 @@ class VideoPipeline:
                 "transcript_truncated": truncated,
                 "frame_count": len(main.frames) if saw else 0,
                 "summary": summary,
+                "style": self.settings.style,
+                "question": question if self.settings.style == STYLE_DETAIL else "",
                 "cost_usd": cost,
                 "elapsed_s": round(time.monotonic() - started, 1),
                 "created_at": time.time(),
             }
+            if self.settings.style == STYLE_DETAIL and main.has_frames and self.settings.thumbnails > 0:
+                record["thumbs"] = await asyncio.to_thread(self._encode_thumbs, main.frames)
             if self.cache is not None:
                 try:
-                    await self.cache.put(ref.key_str, record)
+                    await self.cache.put(cache_key(ref.key_str, self.settings.style), record)
                 except OSError as exc:
                     logger.warning("写缓存失败：%s", exc)
             logger.info(
@@ -236,6 +274,16 @@ class VideoPipeline:
             if not ok:
                 logger.warning("临时目录没能删干净：%s（下次加载时会再清理）", runner.run_dir.name)
 
+    def _encode_thumbs(self, frames: list[FrameInfo]) -> list[dict[str, str]]:
+        out = []
+        for f in pick_thumbnails(frames, self.settings.thumbnails):
+            b64 = encode_thumbnail(f.path)
+            if b64:
+                out.append({"t": f.t, "b64": b64})
+        return out
+
     def _fail(self, ref: VideoRef, reason: str, kind: str, title: str) -> JobOutcome:
         logger.info("视频理解失败 %s kind=%s：%s", ref.key_str, kind, reason)
-        return JobOutcome(False, render_failure(ref, reason, title=title), ref.key_str, title, error_kind=kind)
+        return JobOutcome(
+            False, render_failure(ref, reason, title=title), ref.key_str, title, error_kind=kind, reason=reason
+        )

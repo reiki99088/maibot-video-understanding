@@ -261,6 +261,52 @@ def write_jpegs(d: Path, n: int, size=(640, 360)):
         Image.new("RGB", size, (i * 20 % 255, 100, 150)).save(d / f"frame_{i + 1:04d}.jpg", "JPEG")
 
 
+class DetailStyle(unittest.TestCase):
+    def test_detail_prompt_sections(self):
+        p, _ = U.build_prompt(META, make_report(Path("C:/f"), 3), question="猫叫什么", frames_mode="paths", style=U.STYLE_DETAIL)
+        for h in ("【概述】", "【内容时间线】", "【画面细节】", "【关键信息】", "【关于提问】"):
+            self.assertIn(h, p)
+        self.assertIn("1500～3500 字", p)
+        self.assertIn("不要用 Markdown", p)
+        self.assertIn("Read 工具", p)
+        self.assertNotIn("不超过 1200 字", p)
+        self.assertIn("<<<视频资料-", p)  # 资料区边界不变
+
+    def test_detail_without_frames_or_question(self):
+        p, _ = U.build_prompt(META, make_report(), frames_mode="none", style=U.STYLE_DETAIL)
+        self.assertNotIn("【画面细节】只有", p)
+        self.assertNotIn("【关于提问】", p)
+        self.assertIn("未看画面", p)
+
+    def test_brief_unchanged_by_default(self):
+        p, _ = U.build_prompt(META, make_report())
+        self.assertIn("不超过 1200 字", p)
+        self.assertNotIn("【内容时间线】", p)
+
+    def test_internal_backend_uses_style(self):
+        llm = FakeLLM([{"success": True, "response": "【概述】\n详细"}])
+        settings = U.UnderstandingSettings(style=U.STYLE_DETAIL, summary_max_chars=6000, max_tokens=4096)
+        u = run(U.InternalBackend(llm).understand(META, make_report(), "", settings))
+        self.assertEqual(u.summary, "【概述】\n详细")
+        prompt, kw = llm.calls[0]
+        self.assertIn("【内容时间线】", prompt[1]["content"])
+        self.assertEqual(kw["max_tokens"], 4096)
+
+    def test_encode_thumbnail(self):
+        tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        write_jpegs(tmp, 1, size=(1280, 720))
+        b64 = U.encode_thumbnail(str(tmp / "frame_0001.jpg"))
+        from PIL import Image
+        import io
+
+        with Image.open(io.BytesIO(base64.b64decode(b64))) as im:
+            self.assertEqual(max(im.size), 480)
+        (tmp / "bad.jpg").write_bytes(b"\xff\xd8\xff\xe0fake")
+        self.assertIsNone(U.encode_thumbnail(str(tmp / "bad.jpg")))
+        self.assertIsNone(U.encode_thumbnail(str(tmp / "missing.jpg")))
+
+
 class InternalBackendTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))

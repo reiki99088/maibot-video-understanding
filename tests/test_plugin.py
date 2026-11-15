@@ -1,4 +1,4 @@
-"""plugin.py：按 MaiBot 加载器方式加载、manifest 用宿主模型校验、配置、隐藏工具 hook、watch_video 处理流程（假 ctx）。
+"""plugin.py：按 MaiBot 加载器方式加载、manifest 用宿主模型校验、配置、隐藏工具 hook、watch_video 与 /watch 处理流程（假 ctx）。
 
 需要 MaiBot 的 python-env（有 maibot_sdk）。宿主 manifest 模型只读导入，不写入 MaiBot 目录（-B 运行）。
 """
@@ -57,16 +57,33 @@ class FakeMaisaka:
 
 
 class FakePipeline:
-    def __init__(self, delay=0.0, ok=True):
-        self.delay, self.ok, self.calls = delay, ok, []
+    def __init__(self, delay=0.0, ok=True, style="brief"):
+        self.delay, self.ok, self.style, self.calls = delay, ok, style, []
 
     async def process(self, ref, question=""):
         self.calls.append((ref.key_str, question))
         await asyncio.sleep(self.delay)
-        return J(self.ok, f"[视频理解结果] {ref.key_str}", ref.key_str, "测试视频", record={"summary": "s"})
+        if not self.ok:
+            return J(False, f"[视频理解结果] 没能看成 {ref.key_str}", ref.key_str, "测试视频", error_kind="live", reason="这是直播")
+        rec = {"title": "测试视频", "platform": "bilibili", "tier": "full", "summary": "【概述】\n讲猫。\n【关键信息】\n· 猫", "style": self.style}
+        return J(True, f"[视频理解结果] {ref.key_str}", ref.key_str, "测试视频", record=rec)
 
 
-def make_plugin(tmp: Path, *, groups=("123",), sync_wait=45, message=None, streams=None, cooldown=0, quota=30):
+class PipelineFactory:
+    """替换 ``plugin._pipeline``：按 style 记录每次新建的假流水线。"""
+
+    def __init__(self, **kw):
+        self.kw, self.made = kw, []
+
+    def __call__(self, style="brief"):
+        fp = FakePipeline(style=style, **self.kw)
+        self.made.append(fp)
+        return fp
+
+
+def make_plugin(
+    tmp: Path, *, groups=("123",), sync_wait=45, message=None, streams=None, cooldown=0, quota=30, command=None, caps=None
+):
     p = M.create_plugin()
     p.set_plugin_config(
         {
@@ -76,14 +93,23 @@ def make_plugin(tmp: Path, *, groups=("123",), sync_wait=45, message=None, strea
             "limits": {"sync_wait_seconds": sync_wait, "per_stream_cooldown_seconds": cooldown, "daily_quota": quota},
             "claude_cli": {"executable": str(tmp / "no-claude.exe")},
             "understanding": {"backend": "auto"},
+            "command": dict(command or {}),
         }
     )
+    caps = dict(caps or {})
+    calls = []
 
     async def call_capability(name, timeout_ms=None, **kw):
-        assert name == "chat.get_all_streams"
-        return streams if streams is not None else []
+        if name == "chat.get_all_streams":
+            return streams if streams is not None else []
+        calls.append((name, kw))
+        res = caps.get(name, True)
+        if isinstance(res, BaseException):
+            raise res
+        return res(kw) if callable(res) else res
 
     ctx = SimpleNamespace(
+        cap_calls=calls,
         logger=logging.getLogger("plugin.local.video-understanding.test"),
         paths=SimpleNamespace(data_dir=tmp / "data", runtime_dir=tmp / "runtime"),
         maisaka=FakeMaisaka(),
@@ -99,7 +125,10 @@ class LoadAndManifest(unittest.TestCase):
     def test_components(self):
         p = M.create_plugin()
         comps = {c["name"]: c for c in p.get_components()}
-        self.assertEqual(set(comps), {"watch_video", "video_understanding_tool_scope"})
+        self.assertEqual(set(comps), {"watch_video", "video_understanding_tool_scope", "watch"})
+        cmd = json.dumps(comps["watch"], ensure_ascii=False, default=str)
+        self.assertIn("COMMAND", cmd.upper())
+        self.assertIn("/watch", cmd)
         tool = comps["watch_video"]
         self.assertEqual(str(tool.get("type") or tool.get("component_type")), "TOOL")
         blob = json.dumps(tool, ensure_ascii=False, default=str)
@@ -116,6 +145,7 @@ class LoadAndManifest(unittest.TestCase):
         self.assertEqual(m.id, "local.video-understanding")
         caps = set(m.capabilities)
         self.assertTrue({"maisaka.context.append", "maisaka.proactive.trigger", "message.get_by_id", "message.get_recent", "llm.generate", "chat.get_all_streams"} <= caps)
+        self.assertTrue({"send.text", "send.forward", "send.image", "render.html2png"} <= caps)
 
     def test_config_defaults_and_example(self):
         cfg = M.VideoUnderstandingConfig()
@@ -124,6 +154,7 @@ class LoadAndManifest(unittest.TestCase):
         self.assertEqual(cfg.understanding.backend, "auto")
         self.assertEqual(cfg.claude_cli.model, "haiku")
         self.assertEqual(cfg.limits.sync_wait_seconds, 45)
+        self.assertEqual((cfg.command.enabled, cfg.command.output, cfg.command.thumbnails), (True, "forward", 6))
         example = tomllib.loads((PLUGIN_DIR / "config.example.toml").read_text(encoding="utf-8"))
         parsed = M.VideoUnderstandingConfig.model_validate(example)
         self.assertEqual(parsed.model_dump(), cfg.model_dump())  # 示例与默认值一致
@@ -278,6 +309,210 @@ class HandlerTests(unittest.TestCase):
             self.assertTrue(any("claude" in m for m in msgs))  # 配了不存在的 claude.exe
 
         self._with_plugin(body)
+
+
+class CommandTests(unittest.TestCase):
+    """/watch 指令：校验后立刻返回（拦截），后台定位 → 观看（详细版）→ 发合并转发 / 卡片 / 文本 → 记进上下文。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _with_plugin(self, body, **kw):
+        async def go():
+            p, ctx = make_plugin(self.tmp, **kw)
+            await p.on_load()
+            try:
+                return await body(p, ctx)
+            finally:
+                await p.on_unload()
+
+        return run(go())
+
+    @staticmethod
+    async def settle(p, rounds=40):
+        for _ in range(rounds):
+            await asyncio.sleep(0.02)
+            if not p._bg and not (p._jobs and p._jobs.active_count()) and not (p._jobs and p._jobs._delivery_tasks):
+                return
+
+    @staticmethod
+    def sent(ctx, name):
+        return [kw for n, kw in ctx.cap_calls if n == name]
+
+    def test_closed_or_not_command_does_not_intercept(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            self.assertEqual(await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="999"), (False, "未开放的聊天", False))
+            self.assertEqual(await p.watch_command(text=f"帮我 /watch {BV}", stream_id="s1", group_id="123"), (False, None, False))
+            await self.settle(p)
+            self.assertEqual(ctx.cap_calls, [])
+            self.assertEqual(p._pipeline.made, [])
+
+        self._with_plugin(body)
+
+    def test_disabled_by_config(self):
+        async def body(p, ctx):
+            self.assertEqual(await p.watch_command(text="/watch", stream_id="s1", group_id="123"), (False, None, False))
+
+        self._with_plugin(body, command={"enabled": False})
+
+    def test_help(self):
+        async def body(p, ctx):
+            self.assertEqual(await p.watch_command(text="/watch 帮助", stream_id="s1", group_id="123"), (True, None, True))
+            await self.settle(p)
+            texts = self.sent(ctx, "send.text")
+            self.assertEqual(len(texts), 1)
+            self.assertIn("/watch 用法", texts[0]["text"])
+
+        self._with_plugin(body)
+
+    def test_success_forward_and_remember(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory(delay=0.05)
+            r = await p.watch_command(text=f"/watch {BV} 猫叫什么", stream_id="s1", group_id="123")
+            self.assertEqual(r, (True, None, True))
+            await self.settle(p)
+            made = p._pipeline.made
+            self.assertEqual([fp.style for fp in made], ["detail"])
+            self.assertEqual(made[0].calls, [(BV_KEY, "猫叫什么")])
+            texts = [kw["text"] for kw in self.sent(ctx, "send.text")]
+            self.assertEqual(len(texts), 1)
+            self.assertIn("收到，开始看", texts[0])
+            fwd = self.sent(ctx, "send.forward")
+            self.assertEqual(len(fwd), 1)
+            self.assertEqual(fwd[0]["stream_id"], "s1")
+            nodes = fwd[0]["messages"]
+            self.assertIn("【视频详解】《测试视频》", nodes[0]["segments"][0]["content"])
+            self.assertTrue(any("【概述】" in n["segments"][0]["content"] for n in nodes))
+            # 记进上下文，但不唤醒 planner
+            self.assertEqual(len(ctx.maisaka.appended), 1)
+            self.assertTrue(ctx.maisaka.appended[0][1][0]["data"].startswith("[视频详解·已发到群里]"))
+            self.assertEqual(ctx.maisaka.triggered, [])
+
+        self._with_plugin(body)
+
+    def test_detail_cache_hit_and_shared_with_tool(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            rec = {"platform": "bilibili", "title": "缓存标题", "canonical_url": BV + "/", "tier": "full", "summary": "【概述】\n缓存的详细解读", "question": ""}
+            await p._cache.put(BV_KEY + "#detail", rec)
+            await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertEqual(p._pipeline.made, [])
+            self.assertEqual(self.sent(ctx, "send.text"), [])  # 命中缓存：不发「开始看」
+            nodes = self.sent(ctx, "send.forward")[0]["messages"]
+            self.assertIn("之前看过", nodes[0]["segments"][0]["content"])
+            # planner 的工具也能用详细版缓存
+            r = await p.watch_video(url=BV, stream_id="s1", group_id="123")
+            self.assertTrue(r["success"])
+            self.assertIn("缓存的详细解读", r["content"])
+            self.assertEqual(p._pipeline.made, [])
+            # 换了问题：重新看
+            await p.watch_command(text=f"/watch {BV} 新问题", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertEqual(len(p._pipeline.made), 1)
+
+        self._with_plugin(body)
+
+    def test_failure_message(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory(ok=False)
+            await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            texts = [kw["text"] for kw in self.sent(ctx, "send.text")]
+            self.assertEqual(texts[-1], "没能看成《测试视频》：这是直播。")
+            self.assertEqual(self.sent(ctx, "send.forward"), [])
+            self.assertEqual(ctx.maisaka.appended, [])
+
+        self._with_plugin(body)
+
+    def test_forward_fails_falls_back_to_text(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            texts = [kw["text"] for kw in self.sent(ctx, "send.text")]
+            self.assertEqual(len(self.sent(ctx, "send.forward")), 1)
+            self.assertTrue(any(t.startswith("【视频详解】") for t in texts), texts)
+            self.assertIn("文字", ctx.maisaka.appended[0][1][0]["data"])
+
+        self._with_plugin(body, caps={"send.forward": False})
+
+    def test_forward_timeout_does_not_duplicate(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            texts = [kw["text"] for kw in self.sent(ctx, "send.text")]
+            self.assertFalse(any(t.startswith("【视频详解】") for t in texts), texts)
+            self.assertEqual(ctx.maisaka.appended, [])
+
+        self._with_plugin(body, caps={"send.forward": TimeoutError("[E_TIMEOUT] cap.call 超时")})
+
+    def test_image_mode_and_fallback(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            render = self.sent(ctx, "render.html2png")
+            self.assertEqual(len(render), 1)
+            self.assertEqual(render[0]["selector"], "#card")
+            self.assertFalse(render[0]["allow_network"])
+            self.assertIn("测试视频", render[0]["html"])
+            self.assertEqual(self.sent(ctx, "send.image")[0]["image_base64"], "UE5H")
+            self.assertEqual(self.sent(ctx, "send.forward"), [])
+
+        self._with_plugin(
+            body,
+            command={"output": "image"},
+            caps={"render.html2png": {"success": True, "result": {"image_base64": "UE5H", "mime_type": "image/png"}}},
+        )
+
+        async def body2(p, ctx):
+            p._pipeline = PipelineFactory()
+            await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertEqual(self.sent(ctx, "send.image"), [])
+            self.assertEqual(len(self.sent(ctx, "send.forward")), 1)  # 渲染失败回落合并转发
+
+        self._with_plugin(
+            body2, command={"output": "image"}, caps={"render.html2png": {"success": False, "error": "no browser"}}
+        )
+
+    def test_reply_to_card(self):
+        card = {"meta": {"news": {"title": "卡片标题", "jumpUrl": "https://www.youtube.com/watch?v=jNQXAC9IVRw"}}}
+        msgs = {"-5": {"message_info": {"additional_config": {"platform_card_payloads": [{"payload": json.dumps(card)}]}}}}
+        message = FakeMessage(by_id=msgs)
+        cmd_msg = {
+            "processed_plain_text": "[回复了张三的消息: [小程序]] /watch",
+            "raw_message": [{"type": "reply", "data": {"target_message_id": "-5"}}, {"type": "text", "data": "/watch"}],
+        }
+
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            r = await p.watch_command(text=cmd_msg["processed_plain_text"], stream_id="s1", group_id="123", message=cmd_msg)
+            self.assertEqual(r, (True, None, True))
+            await self.settle(p)
+            self.assertEqual(p._pipeline.made[0].calls[0][0], "youtube:jNQXAC9IVRw:p1")
+            self.assertIn(("get_by_id", "-5", "s1"), message.calls)
+
+        self._with_plugin(body, message=message)
+
+    def test_nothing_found_and_rate_limit(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            await p.watch_command(text="/watch", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertIn("没能确定要看哪个视频", self.sent(ctx, "send.text")[-1]["text"])
+            await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            await p.watch_command(text="/watch https://www.youtube.com/watch?v=jNQXAC9IVRw", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertIn("秒后", self.sent(ctx, "send.text")[-1]["text"])
+            self.assertEqual(len(p._pipeline.made), 1)
+
+        self._with_plugin(body, cooldown=60)
 
 
 class HookTests(unittest.TestCase):

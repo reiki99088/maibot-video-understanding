@@ -51,7 +51,19 @@ class ResultCache:
         tmp = p.with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, p)
+        # Windows 上刚写完的文件可能被杀毒 / 索引短暂占用，os.replace 会拒绝访问：稍等重试
+        for attempt in range(5):
+            try:
+                os.replace(tmp, p)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def _purge_sync(self) -> int:
         if not self.root.is_dir() or not self.ttl_seconds:

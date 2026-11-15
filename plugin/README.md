@@ -1,6 +1,9 @@
 # 视频理解插件（local.video-understanding）
 
-给麦麦（MaiBot 1.3.16 / SDK 2.17.0）一个 `watch_video` 工具：群里有人分享 B站 / YouTube 视频时，planner 可以调用它“看”视频——抽帧看画面、读字幕或语音转写，拿到一份客观的内容理解，再按自己的人设回应。
+给麦麦（MaiBot 1.3.16 / SDK 2.17.0）两种看视频的方式：
+
+- **自主观看**：`watch_video` 工具。群里有人分享 B站 / YouTube 视频时，planner 自己决定要不要“看”——抽帧看画面、读字幕或语音转写，拿到一份客观的内容理解（简版），再按自己的人设回应。
+- **指令观看**：`/watch` 指令。群友直接下指令，插件把视频的**详细解读**发到群里（默认合并转发），不经过 planner。
 
 本目录可以整个复制成 `MaiBot\plugins\local_video-understanding` 使用。**复制或改动 `plugins\` 下任何 `.py` / `_manifest.json` 都会让全部插件重启约 30 秒。**
 
@@ -25,6 +28,44 @@ planner 调 watch_video(url / msg_id / question)
   - `internal`：MaiBot 的 `vlm` 槽位一次发全部帧；失败或没有画面时，用 `utils` 槽位只总结文字稿。
 - **结果缓存**：客观理解按视频（平台 + id + 分P）缓存 30 天，跨群复用；这不是记忆，只是省下重复下载和理解的开销。
 
+## /watch 指令
+
+```
+/watch 视频链接            直接看这个视频，发出详细解读
+（回复一条带视频的消息）/watch   看被回复的那条（链接、B站小程序卡片、iOS 图文卡片都行）
+/watch 链接 你的问题       解读里多一节【关于提问】
+/watch                     看最近一条视频
+/watch 帮助                用法
+```
+
+和自主观看的区别：
+
+| | 自主观看（`watch_video`） | 指令观看（`/watch`） |
+|---|---|---|
+| 谁决定看 | planner | 群友 |
+| 理解内容 | 简版，≤1200 字，给 planner 当资料 | 详细版，1500～3500 字，按【概述】【内容时间线】【画面细节】【关键信息】分节 |
+| 谁来说 | 麦麦用自己的口吻回应 | 插件直接发出解读原文，消息被拦截，planner 不再回复 |
+| 长视频 | 45 秒内同步，否则后台看完唤醒 planner | 先回一句“开始看了”，看完直接发 |
+| 截图 | 无 | 均匀挑几张帧附上（`command.thumbnails`，默认 6） |
+
+两条路径共用链接定位、群白名单、每日配额与冷却、排队、watch.py 和理解后端；缓存分开存（详细版键带 `#detail`），但 planner 的工具在简版缺失时也会用详细版（截短到 2800 字）。
+
+**输出形式**（`command.output`）：
+
+- `forward`（默认）合并转发：群里只占一条，点开分节阅读；文字能复制；开头一节是标题、UP主、时长、链接和观看方式，接着是截图，再是各节正文（长的一节拆成几段）。本实例里贴吧搬运插件已经在用合并转发，NapCat 支持。
+- `image` 图片卡片：用宿主的 `render.html2png`（Playwright + Chromium，`bot_config.toml` 的 `[plugin_runtime.render]` 默认开启）渲染成一张 720 宽（1.5 倍截图，1080 像素）的长图，截图内嵌、不访问外网。图文穿插的版式：
+  - 封面：第一张截图虚化做底，前景是清晰的封面图、标题、UP主、时长和观看方式；没有截图时用平台色渐变。
+  - 概述做成大号导语；内容时间线是竖向时间轴，其余截图按时间点配到“正在讲这一段”的条目下面（每段最多一张，配不上的进画面细节的图廊）。
+  - 画面细节是要点列表 + 图廊；关键信息拆成带小标签的要点卡（`标签：内容`）；关于提问是问答框；引号里的原话用浅色荧光底线强调。
+  排版最好看，但文字不能复制，内容很长时手机上要放大看（真实样例约 1080×5800）。渲染失败自动回落合并转发。离线预览：`tools/render_card.py <record_full.json>`。
+- `text` 纯文本：最多 4 条、每条 ≤1500 字，超出截断。
+
+合并转发失败（宿主明确返回失败）时回落纯文本；但如果是**超时**就不再回落，因为合并转发超时多半其实已经发出去了，再发一份会刷屏。
+
+发出去之后，插件把解读（≤2800 字）用 `maisaka.context.append` 记进这个群的上下文，只记不唤醒（`command.remember_in_context`）。之后群友接着聊这个视频，麦麦知道内容。
+
+不在白名单里的群发 `/watch`：插件不拦截、不回复，就像没装这个插件。
+
 ## 依赖（本机已具备）
 
 - watch skill：`~/.agents/skills/watch/scripts/watch.py`（插件只调用，不修改）。硅基流动转写补丁如被 `npx skills update` 覆盖，自检会在日志里提醒。
@@ -47,6 +88,10 @@ planner 调 watch_video(url / msg_id / question)
 | `limits.per_stream_cooldown_seconds` | 60 | 同一聊天两次新观看的最小间隔 |
 | `understanding.backend` | `auto` | `auto` / `claude_cli` / `internal` |
 | `claude_cli.max_budget_usd` | 0.3 | 单次调用花费上限 |
+| `command.enabled` | `true` | 是否启用 `/watch` |
+| `command.output` | `forward` | `forward` / `image` / `text` |
+| `command.thumbnails` | 6 | 附带几张画面截图（0 = 不带） |
+| `command.remember_in_context` | `true` | 发出后记进上下文（不唤醒） |
 
 不在白名单里的会话，`watch_video` 会在 planner 请求前从工具列表里被移除（`maisaka.planner.before_request` 钩子）；即使被调用，handler 也会再拒绝一次。
 
@@ -60,11 +105,12 @@ planner 调 watch_video(url / msg_id / question)
 
 | 文件 | 内容 |
 |---|---|
-| `plugin.py` | 配置模型、`watch_video` 工具、隐藏工具的钩子、生命周期与自检 |
+| `plugin.py` | 配置模型、`watch_video` 工具、`/watch` 指令与发送、隐藏工具的钩子、生命周期与自检 |
+| `detail.py` | `/watch` 的指令解析、详细解读分节、合并转发节点、HTML 卡片、纯文本分条 |
 | `links.py` | 链接抽取、分类、规范化、短链解析（防 SSRF） |
 | `watch_runner.py` | 工具定位、watch.py 子进程（超时杀进程树）、报告解析、分档、失败分类、清理 |
 | `understanding.py` | claude_cli / internal 两个理解后端与自动回落 |
-| `pipeline.py` | 单个视频的完整流程与给 planner 的文本 |
+| `pipeline.py` | 单个视频的完整流程（简版 / 详细版）、缩略图、给 planner 的文本 |
 | `jobs.py` | 任务去重、并发闸门、同步等待、后台回灌、限额 |
 | `result_cache.py` | 理解结果缓存 |
 | `access.py` | 群白名单与会话映射 |

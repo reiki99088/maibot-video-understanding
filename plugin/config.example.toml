@@ -45,3 +45,12 @@ model = "haiku"
 timeout_seconds = 240
 max_budget_usd = 0.3
 max_retries = 2
+
+[command]
+# /watch 指令：群友直接下指令，插件把详细解读发到群里（不经过 planner）。开放范围同 [access]。
+enabled = true
+output = "forward"          # forward 合并转发（推荐）| image 渲染成长图（失败回落合并转发）| text 分几条纯文本
+thumbnails = 6              # 附带几张画面截图（图片卡片里第一张做封面，其余按时间点配到时间线旁；0 = 不带）
+forward_name = "视频详解"    # 合并转发里显示的昵称
+remember_in_context = true  # 发出后记进麦麦上下文（不唤醒），之后聊到这个视频时麦麦知道内容
+detail_max_tokens = 4096    # internal 后端写详细解读时的 max_tokens

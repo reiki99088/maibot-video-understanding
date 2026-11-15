@@ -1,7 +1,10 @@
-"""视频理解插件（local.video-understanding）：给 planner 提供 ``watch_video`` 工具。
+"""视频理解插件（local.video-understanding）：给 planner 提供 ``watch_video`` 工具，另有 ``/watch`` 指令。
 
-M1 范围：链接定位 → 短链解析 → 结果缓存 → watch.py → 理解后端（claude_cli / internal，自动回落）
-→ 同步等待预算内直接返回，超出则转后台并回灌唤醒 planner。
+两条处理路径共用链接定位、去重、限额、watch.py 与理解后端：
+- 自主观看（``watch_video`` 工具）：planner 自己决定看不看；简版理解（≤1200 字）交回 planner，
+  由麦麦用自己的口吻回应；同步等待预算内直接返回，超出则转后台并回灌唤醒 planner。
+- 指令观看（``/watch``）：群友直接下指令；详细解读（按小标题分节，1500～3500 字）由插件直接发到群里
+  （默认合并转发，可选图片卡片 / 纯文本），拦截消息不再交给 planner，发完记一笔进上下文。
 M2（见闻沉淀）/ M3（带出与人格）在 ``JobOutcome.record`` 与 planner hook 上扩展。
 
 设计说明见 PLAN.md；验证状态见 docs/verification.md。
@@ -15,16 +18,19 @@ import time
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from maibot_sdk import Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
+from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 from pydantic import field_validator
 
+from . import detail
 from .access import AccessPolicy, filter_tool_definitions
-from .jobs import BackgroundNotifier, JobManager, JobOutcome, QueueFullError, RateLimiter
+from .jobs import SOURCE_KIND, BackgroundNotifier, JobManager, JobOutcome, QueueFullError, RateLimiter
 from .links import VideoRef, extract_from_message, extract_video_links, platform_label, resolve_all
-from .pipeline import PipelineSettings, VideoPipeline, render_content
+from .pipeline import PipelineSettings, VideoPipeline, cache_key, render_content
 from .result_cache import ResultCache
 from .understanding import (
+    STYLE_BRIEF,
+    STYLE_DETAIL,
     ClaudeCliBackend,
     ClaudeCliSettings,
     InternalBackend,
@@ -37,6 +43,10 @@ from .watch_runner import WatchSettings, cleanup_stale_runs, discover_tools, sel
 PLUGIN_ID = "local.video-understanding"
 TOOL_NAMES = ("watch_video",)
 RECENT_SCAN_LIMIT = 30
+DETAIL_SUMMARY_MAX_CHARS = 6000
+SEND_TEXT_TIMEOUT_MS = 30_000
+SEND_FORWARD_TIMEOUT_MS = 120_000
+RENDER_TIMEOUT_MS = 40_000
 
 
 # ───────── 配置模型 ─────────
@@ -133,6 +143,33 @@ class ClaudeCliSection(PluginConfigBase):
     max_retries: int = Field(default=2, ge=0, le=10, description="API 重试次数；网关不通时可快速失败并回落")
 
 
+class CommandSection(PluginConfigBase):
+    __ui_label__ = "/watch 指令"
+    __ui_order__ = 6
+    enabled: bool = Field(
+        default=True, description="是否启用 /watch 指令（开放范围同上面的群白名单）", json_schema_extra={"label": "启用指令"}
+    )
+    output: Literal["forward", "image", "text"] = Field(
+        default="forward",
+        description="详细解读的发送形式：forward 合并转发（推荐）；image 渲染成长图（失败回落合并转发）；text 分几条纯文本",
+        json_schema_extra={"label": "发送形式"},
+    )
+    thumbnails: int = Field(
+        default=6, ge=0, le=9, description="附带几张画面截图（合并转发里单独一节；图片卡片里按时间点配到时间线各段旁；0 = 不带）", json_schema_extra={"label": "截图张数"}
+    )
+    forward_name: str = Field(
+        default="视频详解", description="合并转发里显示的发送者昵称", json_schema_extra={"label": "转发昵称"}
+    )
+    remember_in_context: bool = Field(
+        default=True,
+        description="发出后把解读记进麦麦的上下文（不唤醒回复），之后群友聊到这个视频时麦麦知道内容",
+        json_schema_extra={"label": "记进上下文"},
+    )
+    detail_max_tokens: int = Field(
+        default=4096, ge=1024, le=16384, description="internal 后端写详细解读时的 max_tokens", json_schema_extra={"label": "详细版 max_tokens"}
+    )
+
+
 class VideoUnderstandingConfig(PluginConfigBase):
     plugin: PluginSection = Field(default_factory=PluginSection)
     access: AccessSection = Field(default_factory=AccessSection)
@@ -140,6 +177,7 @@ class VideoUnderstandingConfig(PluginConfigBase):
     limits: LimitsSection = Field(default_factory=LimitsSection)
     understanding: UnderstandingSection = Field(default_factory=UnderstandingSection)
     claude_cli: ClaudeCliSection = Field(default_factory=ClaudeCliSection)
+    command: CommandSection = Field(default_factory=CommandSection)
 
 
 # ───────── 工具描述 ─────────
@@ -265,17 +303,21 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             transcript_max_minutes=c.limits.transcript_max_minutes,
         )
 
-    def _pipeline(self) -> VideoPipeline:
+    def _pipeline(self, style: str = STYLE_BRIEF) -> VideoPipeline:
         c = self.config
+        detailed = style == STYLE_DETAIL
         us = UnderstandingSettings(
             backend=c.understanding.backend,
+            style=style,
             vision_task=c.understanding.vision_task,
             vision_model_name=c.understanding.vision_model_name,
             text_task=c.understanding.text_task,
-            max_tokens=c.understanding.max_tokens,
+            max_tokens=max(c.understanding.max_tokens, c.command.detail_max_tokens) if detailed else c.understanding.max_tokens,
             timeout_seconds=c.understanding.timeout_seconds,
             transcript_char_limit=c.understanding.transcript_char_limit,
         )
+        if detailed:
+            us.summary_max_chars = DETAIL_SUMMARY_MAX_CHARS
         cs = ClaudeCliSettings(
             executable=c.claude_cli.executable,
             model=c.claude_cli.model,
@@ -287,7 +329,10 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
         return VideoPipeline(
             watch_settings=self._watch_settings(),
             settings=PipelineSettings(
-                job_timeout_seconds=c.limits.job_timeout_seconds, probe_timeout_seconds=c.limits.probe_timeout_seconds
+                job_timeout_seconds=c.limits.job_timeout_seconds,
+                probe_timeout_seconds=c.limits.probe_timeout_seconds,
+                style=style,
+                thumbnails=c.command.thumbnails if detailed else 0,
             ),
             runs_root=str(self._runs_root()),
             tools=lambda: self._tools,
@@ -380,22 +425,10 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
         if not self.config.plugin.enabled:
             return {"success": False, "content": "视频理解插件已停用。"}
         stream_id = str(stream_id or kwargs.get("chat_id") or "")
-        group_id = str(group_id or "")
-        if group_id:
-            self._access.learn(stream_id, group_id=group_id)
-            allowed = self._access.allowed_ids(group_id=group_id)
-        else:  # 没注入群号：优先用已知映射，未知按私聊处理
-            known = self._access.allowed_session(stream_id)
-            allowed = known if known is not None else self._access.allow_private
-        if not stream_id or not allowed:
+        if not self._stream_allowed(stream_id, str(group_id or "")):
             return {"success": False, "content": "这个聊天没有开放视频理解功能，不要再调用 watch_video，也不要编造视频内容。"}
 
-        if self._ready is not None and not self._ready.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(self._ready), 20)
-            except asyncio.TimeoutError:
-                pass
-        fatal = [m for lvl, m in self._issues if lvl == "error" and "claude" not in m]
+        fatal = await self._wait_ready()
         if fatal:
             log.warning("watch_video 未就绪：%s", "；".join(fatal))
             return {"success": False, "content": "视频理解功能暂时不可用（本机工具缺失），不要编造视频内容。"}
@@ -410,9 +443,9 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             why = "；".join(dict.fromkeys(reasons)) if reasons else "没找到 B站 / YouTube 视频链接"
             return {"success": False, "content": f"没能确定要看的视频：{why}。不要编造视频内容。"}
 
-        # 缓存命中：同步返回，不计配额
+        # 缓存命中：同步返回，不计配额（/watch 留下的详细版也能用，渲染时会截短）
         if self._cache is not None:
-            cached = await self._cache.get(ref.key_str)
+            cached = await self._cache.get(ref.key_str) or await self._cache.get(cache_key(ref.key_str, STYLE_DETAIL))
             if cached:
                 log.info("视频理解缓存命中 %s", ref.key_str)
                 return {"success": True, "content": render_content(cached, from_cache=True, question=question)}
@@ -445,6 +478,24 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             ),
         }
 
+    def _stream_allowed(self, stream_id: str, group_id: str) -> bool:
+        if not stream_id:
+            return False
+        if group_id:
+            self._access.learn(stream_id, group_id=group_id)
+            return self._access.allowed_ids(group_id=group_id)
+        known = self._access.allowed_session(stream_id)  # 没注入群号：优先用已知映射，未知按私聊处理
+        return known if known is not None else self._access.allow_private
+
+    async def _wait_ready(self) -> list[str]:
+        """等启动自检（≤20 秒）；返回致命问题（claude 缺失不算，可回落 internal）。"""
+        if self._ready is not None and not self._ready.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._ready), 20)
+            except asyncio.TimeoutError:
+                pass
+        return [m for lvl, m in self._issues if lvl == "error" and "claude" not in m]
+
     @staticmethod
     def _tool_result(outcome: JobOutcome) -> dict[str, Any]:
         return {"success": True, "content": outcome.content} if outcome.ok else {"success": False, "content": outcome.content}
@@ -454,10 +505,191 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
         ok = await self._notifier.deliver(stream_id, outcome)
         self.ctx.logger.info("后台结果已回灌 %s ok=%s 回灌%s", outcome.video_key, outcome.ok, "成功" if ok else "部分失败")
 
+    # ───────── /watch 指令 ─────────
+
+    @Command(
+        "watch",
+        description="/watch [视频链接] [问题]：直接把视频的详细解读发到群里（回复一条带视频的消息再发 /watch 也行）",
+        pattern=detail.COMMAND_PATTERN,
+    )
+    async def watch_command(
+        self,
+        text: str = "",
+        stream_id: str = "",
+        group_id: str = "",
+        message: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> tuple[bool, Optional[str], bool]:
+        """只做校验并转后台，立刻返回（宿主等命令的 RPC 默认 60 秒）。返回 ``(成功, 日志文本, 拦截)``。"""
+        if not (self.config.plugin.enabled and self.config.command.enabled):
+            return False, None, False
+        if not text and isinstance(message, dict):
+            text = str(message.get("processed_plain_text") or "")
+        arg = detail.parse_command(str(text or ""))
+        if arg is None:  # 只是引用里带了 /watch，或 /watch 不在开头：当普通消息
+            return False, None, False
+        stream_id = str(stream_id or "")
+        if not self._stream_allowed(stream_id, str(group_id or "")):
+            return False, "未开放的聊天", False  # 不拦截，也不提示：对未开放的群表现得像没装插件
+        self._spawn(
+            self._run_watch_command(stream_id, arg, message if isinstance(message, dict) else None),
+            "video-understanding-command",
+        )
+        return True, None, True
+
+    async def _run_watch_command(self, stream_id: str, arg: str, message: Optional[dict[str, Any]]) -> None:
+        log = self.ctx.logger
+        try:
+            if detail.is_help(arg):
+                await self._say(stream_id, detail.COMMAND_HELP)
+                return
+            fatal = await self._wait_ready()
+            if fatal:
+                log.warning("/watch 未就绪：%s", "；".join(fatal))
+                await self._say(stream_id, "视频理解功能暂时不可用（本机工具缺失）。")
+                return
+            url_text, question = detail.split_arg(arg)
+            try:
+                ref, reasons = await self._locate(url_text, "", stream_id, message=message)
+            except Exception as exc:
+                log.warning("定位视频链接失败：%s", exc)
+                ref, reasons = None, []
+            if ref is None:
+                why = "；".join(dict.fromkeys(reasons)) if reasons else "没找到 B站 / YouTube 视频链接"
+                await self._say(stream_id, f"没能确定要看哪个视频：{why}。\n发 /watch 帮助 查看用法。")
+                return
+
+            key = cache_key(ref.key_str, STYLE_DETAIL)
+            if self._cache is not None:
+                cached = await self._cache.get(key)
+                if cached and (not question or question == cached.get("question")):
+                    log.info("/watch 缓存命中 %s", key)
+                    outcome = JobOutcome(True, "", ref.key_str, str(cached.get("title") or ""), from_cache=True, record=cached)
+                    await self._deliver_detail(stream_id, outcome)
+                    return
+
+            assert self._jobs is not None
+            title = f"《{ref.title_hint}》" if ref.title_hint else f"这个{platform_label(ref.platform)}视频"
+            job = self._jobs.get(key)
+            if job is None:
+                reason = self._limiter.check(stream_id)
+                if reason:
+                    await self._say(stream_id, f"现在不能看新视频：{reason}。")
+                    return
+                pipeline = self._pipeline(STYLE_DETAIL)
+                try:
+                    job, _ = self._jobs.submit(key, lambda: pipeline.process(ref, question), label=key)
+                except QueueFullError as exc:
+                    await self._say(stream_id, f"现在不能看新视频：{exc}，稍后再试。")
+                    return
+                self._limiter.record(stream_id)
+                ahead = max(0, self._jobs.active_count() - 1)
+                log.info("/watch 开始观看 %s（%s）", ref.key_str, platform_label(ref.platform))
+                ack = f"收到，开始看{title}" + (f"（前面还有 {ahead} 个视频）" if ahead else "") + "，看完把详细解读发出来。"
+            else:
+                ack = f"{title}正在看了，看完一起发出来。"
+            self._jobs.subscribe(job, stream_id, self._deliver_detail)
+            await self._say(stream_id, ack)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("/watch 处理异常")
+            await self._say(stream_id, "处理 /watch 时出错了。")
+
+    async def _deliver_detail(self, stream_id: str, outcome: JobOutcome) -> None:
+        log = self.ctx.logger
+        if not outcome.ok:
+            await self._say(stream_id, detail.failure_text(outcome.title, outcome.reason or "处理出错"))
+            return
+        rec = dict(outcome.record or {})
+        mode = await self._send_detail(stream_id, rec, from_cache=outcome.from_cache)
+        log.info("/watch 结果已发送 %s 形式=%s", outcome.video_key, mode or "失败")
+        if mode and self.config.command.remember_in_context:
+            note = detail.context_note(rec, mode=mode)
+            try:
+                res = await self.ctx.maisaka.context.append(
+                    stream_id, [{"type": "text", "data": note}], visible_text=note, source_kind=SOURCE_KIND
+                )
+                if isinstance(res, dict) and res.get("success") is False:
+                    log.warning("/watch 记入上下文失败：%s", str(res.get("error"))[:200])
+            except Exception as exc:
+                log.warning("/watch 记入上下文异常：%s", exc)
+
+    async def _send_detail(self, stream_id: str, rec: dict[str, Any], *, from_cache: bool) -> str:
+        """按配置的形式发送，失败依次回落；返回实际用的形式，全失败返回空串。"""
+        log = self.ctx.logger
+        order = {"image": ["image", "forward", "text"], "forward": ["forward", "text"], "text": ["text"]}
+        for mode in order.get(self.config.command.output, ["forward", "text"]):
+            try:
+                if mode == "image" and await self._send_card(stream_id, rec, from_cache):
+                    return mode
+                if mode == "forward":
+                    nodes = detail.forward_nodes(rec, name=self.config.command.forward_name or "视频详解", from_cache=from_cache)
+                    ok = await self.ctx.call_capability(
+                        "send.forward",
+                        timeout_ms=SEND_FORWARD_TIMEOUT_MS,
+                        messages=nodes,
+                        stream_id=stream_id,
+                        processed_plain_text=f"[视频详解]《{rec.get('title') or ''}》",
+                    )
+                    if ok is True:
+                        return mode
+                if mode == "text":
+                    msgs = detail.text_messages(rec, from_cache=from_cache)
+                    sent = 0
+                    for m in msgs:
+                        sent += bool(await self._say(stream_id, m))
+                    if sent:
+                        return mode
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if mode == "forward" and ("超时" in str(exc) or "timeout" in str(exc).lower()):
+                    # 合并转发超时多半其实已经发出去了：不再回落，免得群里出现两份
+                    log.warning("/watch 发送超时（%s），不再回落：%s", mode, exc)
+                    return ""
+                log.warning("/watch 以 %s 形式发送失败：%s", mode, exc)
+                continue
+            log.warning("/watch 以 %s 形式发送失败，尝试下一种", mode)
+        return ""
+
+    async def _send_card(self, stream_id: str, rec: dict[str, Any], from_cache: bool) -> bool:
+        res = await self.ctx.call_capability(
+            "render.html2png",
+            timeout_ms=RENDER_TIMEOUT_MS + 15_000,
+            html=detail.card_html(rec, from_cache=from_cache),
+            selector="#card",
+            viewport={"width": 760, "height": 900},
+            device_scale_factor=1.5,
+            full_page=True,
+            omit_background=False,
+            wait_until="load",
+            render_timeout_ms=RENDER_TIMEOUT_MS,
+            allow_network=False,
+        )
+        payload = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else res
+        b64 = payload.get("image_base64") if isinstance(payload, dict) else None
+        if not b64:
+            err = res.get("error") if isinstance(res, dict) else None
+            self.ctx.logger.warning("/watch 卡片渲染失败：%s", str(err or "没有图片数据")[:200])
+            return False
+        ok = await self.ctx.call_capability("send.image", timeout_ms=60_000, image_base64=b64, stream_id=stream_id)
+        return ok is True
+
+    async def _say(self, stream_id: str, text: str) -> bool:
+        try:
+            ok = await self.ctx.call_capability("send.text", timeout_ms=SEND_TEXT_TIMEOUT_MS, text=text, stream_id=stream_id)
+            return ok is True
+        except Exception as exc:
+            self.ctx.logger.warning("发送文本失败：%s", exc)
+            return False
+
     # ───────── 定位链接 ─────────
 
-    async def _locate(self, url: str, msg_id: str, stream_id: str) -> tuple[Optional[VideoRef], list[str]]:
-        """url 参数 → msg_id 回查（卡片 JSON、消息段、转发、回复）→ 最近消息扫描。"""
+    async def _locate(
+        self, url: str, msg_id: str, stream_id: str, *, message: Optional[dict[str, Any]] = None
+    ) -> tuple[Optional[VideoRef], list[str]]:
+        """url 参数 → msg_id 回查 / 指令所在消息（卡片 JSON、消息段、转发、回复）→ 最近消息扫描。"""
         reasons: list[str] = []
 
         async def pick(refs: list[VideoRef]) -> Optional[VideoRef]:
@@ -479,6 +711,10 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             ref = await pick(refs)
             if ref:
                 return ref, reasons
+        if message is not None and not url.strip():
+            ref = await pick(await self._refs_with_reply(message, stream_id))
+            if ref:
+                return ref, reasons
         if not url.strip() and not msg_id.strip() or not reasons:
             recent = await self.ctx.message.get_recent(chat_id=stream_id, limit=RECENT_SCAN_LIMIT)
             if isinstance(recent, list):
@@ -494,6 +730,9 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
         msg = await self.ctx.message.get_by_id(msg_id, chat_id=stream_id)
         if not isinstance(msg, dict) or msg.get("success") is False:
             return []
+        return await self._refs_with_reply(msg, stream_id)
+
+    async def _refs_with_reply(self, msg: dict[str, Any], stream_id: str) -> list[VideoRef]:
         refs, reply_ids = extract_from_message(msg)
         if not any(r.supported for r in refs):
             for rid in reply_ids[:1]:  # 回复的那条消息再查一次

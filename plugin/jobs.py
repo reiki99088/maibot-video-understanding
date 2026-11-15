@@ -44,6 +44,7 @@ class JobOutcome:
     error_kind: str = ""
     from_cache: bool = False
     record: Optional[dict[str, Any]] = None  # 成功时的客观理解记录（M2 见闻消化的输入）
+    reason: str = ""  # 失败时给人看的原因（不含给 planner 的提示语）
 
 
 class QueueFullError(Exception):
