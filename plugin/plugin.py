@@ -38,7 +38,7 @@ from .understanding import (
     UnderstandingSettings,
     find_claude_executable,
 )
-from .watch_runner import WatchSettings, cleanup_stale_runs, discover_tools, self_check
+from .watch_runner import FRAMES_HARD_MAX, FrameDensity, WatchSettings, cleanup_stale_runs, discover_tools, self_check
 
 PLUGIN_ID = "local.video-understanding"
 TOOL_NAMES = ("watch_video",)
@@ -56,7 +56,7 @@ class PluginSection(PluginConfigBase):
     __ui_label__ = "插件"
     __ui_order__ = 0
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.0.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
+    config_version: str = Field(default="1.1.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
 
 
 class AccessSection(PluginConfigBase):
@@ -97,13 +97,37 @@ class WatchSection(PluginConfigBase):
         description="B站登录 Cookie（Netscape 格式）；每次复制一份到临时目录使用，只用于 B站链接；留空则不带登录态",
         json_schema_extra={"label": "B站 Cookie 文件"},
     )
-    max_frames: int = Field(default=12, ge=1, le=40, description="完整观看时最多抽多少帧", json_schema_extra={"label": "最大帧数"})
     resolution: int = Field(default=512, ge=256, le=1280, description="抽帧最大宽度（像素）", json_schema_extra={"label": "帧宽度"})
+
+
+class FramesSection(PluginConfigBase):
+    """抽帧上限按时长算：时长（分钟）× 每分钟帧数，再夹在下限和上限之间。只用于完整观看（画面 + 文字稿）的视频。"""
+
+    __ui_label__ = "抽帧密度"
+    __ui_order__ = 3
+    brief_per_minute: float = Field(
+        default=3.0, ge=0.5, le=30, description="麦麦自主观看（watch_video）：每分钟视频抽几帧", json_schema_extra={"label": "自主观看·每分钟帧数"}
+    )
+    brief_min: int = Field(
+        default=8, ge=1, le=FRAMES_HARD_MAX, description="自主观看：再短的视频也至少给这么多帧的额度", json_schema_extra={"label": "自主观看·下限"}
+    )
+    brief_max: int = Field(
+        default=20, ge=1, le=FRAMES_HARD_MAX, description="自主观看：再长的视频最多抽这么多帧", json_schema_extra={"label": "自主观看·上限"}
+    )
+    detail_per_minute: float = Field(
+        default=5.0, ge=0.5, le=30, description="/watch 详细解读：每分钟视频抽几帧", json_schema_extra={"label": "/watch·每分钟帧数"}
+    )
+    detail_min: int = Field(
+        default=12, ge=1, le=FRAMES_HARD_MAX, description="/watch：再短的视频也至少给这么多帧的额度", json_schema_extra={"label": "/watch·下限"}
+    )
+    detail_max: int = Field(
+        default=40, ge=1, le=FRAMES_HARD_MAX, description="/watch：再长的视频最多抽这么多帧", json_schema_extra={"label": "/watch·上限"}
+    )
 
 
 class LimitsSection(PluginConfigBase):
     __ui_label__ = "时长分档与限额"
-    __ui_order__ = 3
+    __ui_order__ = 4
     full_max_minutes: float = Field(default=15.0, ge=1, le=120, description="不超过该时长：画面 + 文字稿完整观看")
     transcript_max_minutes: float = Field(default=60.0, ge=1, le=600, description="不超过该时长：只听文字稿；更长只看简介")
     job_timeout_seconds: int = Field(default=900, ge=60, le=3600, description="单个视频处理总超时（秒）")
@@ -119,7 +143,7 @@ class LimitsSection(PluginConfigBase):
 
 class UnderstandingSection(PluginConfigBase):
     __ui_label__ = "理解后端"
-    __ui_order__ = 4
+    __ui_order__ = 5
     backend: Literal["auto", "claude_cli", "internal"] = Field(
         default="auto", description="auto：先 claude CLI，失败回落 MaiBot 内部模型"
     )
@@ -129,23 +153,29 @@ class UnderstandingSection(PluginConfigBase):
     max_tokens: int = Field(default=1500, ge=256, le=8192, description="internal 后端的 max_tokens（vlm 槽位默认只有 1024）")
     timeout_seconds: int = Field(default=300, ge=30, le=900, description="internal 后端单次调用超时（秒）")
     transcript_char_limit: int = Field(default=30000, ge=2000, le=200000, description="文字稿最多送多少字给模型")
+    max_attached_frames: int = Field(
+        default=24, ge=1, le=FRAMES_HARD_MAX, description="internal 后端一次请求最多附几张图；帧更多时均匀抽稀（有的视觉模型限制图片张数）"
+    )
 
 
 class ClaudeCliSection(PluginConfigBase):
     __ui_label__ = "claude CLI"
-    __ui_order__ = 5
+    __ui_order__ = 6
     executable: str = Field(
         default="", description="claude.exe 路径；留空则在 %LOCALAPPDATA%\\Claude-3p\\claude-code 下自动取最新版本"
     )
     model: str = Field(default="haiku", description="模型别名；sonnet/opus 在本机配置里都指向贵得多的模型")
-    timeout_seconds: int = Field(default=240, ge=30, le=900, description="单次调用超时（秒）")
+    timeout_seconds: int = Field(default=240, ge=30, le=900, description="单次调用超时（秒），按 12 帧定")
+    extra_seconds_per_frame: float = Field(
+        default=6.0, ge=0, le=60, description="帧数超过 12 张时每多一张放宽的超时（秒）；放宽后最多 600 秒"
+    )
     max_budget_usd: float = Field(default=0.3, ge=0.01, le=5, description="单次调用花费上限（美元）")
     max_retries: int = Field(default=2, ge=0, le=10, description="API 重试次数；网关不通时可快速失败并回落")
 
 
 class CommandSection(PluginConfigBase):
     __ui_label__ = "/watch 指令"
-    __ui_order__ = 6
+    __ui_order__ = 7
     enabled: bool = Field(
         default=True, description="是否启用 /watch 指令（开放范围同上面的群白名单）", json_schema_extra={"label": "启用指令"}
     )
@@ -174,6 +204,7 @@ class VideoUnderstandingConfig(PluginConfigBase):
     plugin: PluginSection = Field(default_factory=PluginSection)
     access: AccessSection = Field(default_factory=AccessSection)
     watch: WatchSection = Field(default_factory=WatchSection)
+    frames: FramesSection = Field(default_factory=FramesSection)
     limits: LimitsSection = Field(default_factory=LimitsSection)
     understanding: UnderstandingSection = Field(default_factory=UnderstandingSection)
     claude_cli: ClaudeCliSection = Field(default_factory=ClaudeCliSection)
@@ -296,12 +327,17 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             watch_script=c.watch.watch_script,
             extra_path_dirs=list(c.watch.extra_path_dirs),
             cookies_file=c.watch.cookies_file,
-            max_frames=c.watch.max_frames,
             resolution=c.watch.resolution,
             probe_timeout_seconds=c.limits.probe_timeout_seconds,
             full_max_minutes=c.limits.full_max_minutes,
             transcript_max_minutes=c.limits.transcript_max_minutes,
         )
+
+    def _frame_density(self, style: str) -> FrameDensity:
+        f = self.config.frames
+        if style == STYLE_DETAIL:
+            return FrameDensity(f.detail_per_minute, f.detail_min, f.detail_max)
+        return FrameDensity(f.brief_per_minute, f.brief_min, f.brief_max)
 
     def _pipeline(self, style: str = STYLE_BRIEF) -> VideoPipeline:
         c = self.config
@@ -315,6 +351,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             max_tokens=max(c.understanding.max_tokens, c.command.detail_max_tokens) if detailed else c.understanding.max_tokens,
             timeout_seconds=c.understanding.timeout_seconds,
             transcript_char_limit=c.understanding.transcript_char_limit,
+            max_attached_frames=c.understanding.max_attached_frames,
         )
         if detailed:
             us.summary_max_chars = DETAIL_SUMMARY_MAX_CHARS
@@ -324,6 +361,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             timeout_seconds=c.claude_cli.timeout_seconds,
             max_budget_usd=c.claude_cli.max_budget_usd,
             max_retries=c.claude_cli.max_retries,
+            extra_seconds_per_frame=c.claude_cli.extra_seconds_per_frame,
         )
         understander = Understander(us, claude=ClaudeCliBackend(cs), internal=InternalBackend(self.ctx.llm.generate))
         return VideoPipeline(
@@ -333,6 +371,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
                 probe_timeout_seconds=c.limits.probe_timeout_seconds,
                 style=style,
                 thumbnails=c.command.thumbnails if detailed else 0,
+                frames=self._frame_density(style),
             ),
             runs_root=str(self._runs_root()),
             tools=lambda: self._tools,

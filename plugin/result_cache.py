@@ -12,12 +12,14 @@ import json
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-__all__ = ["ResultCache", "CACHE_VERSION"]
+__all__ = ["ResultCache", "CACHE_VERSION", "TMP_STALE_SECONDS"]
 
 CACHE_VERSION = 1
+TMP_STALE_SECONDS = 3600.0  # 超过这么久的 .tmp 才算写入中断留下的垃圾
 
 
 class ResultCache:
@@ -48,7 +50,9 @@ class ResultCache:
         self.root.mkdir(parents=True, exist_ok=True)
         data = {**record, "key": key, "version": CACHE_VERSION, "created_at": record.get("created_at") or time.time()}
         p = self._path(key)
-        tmp = p.with_suffix(".tmp")
+        # 临时文件名每次都不同：同一个键可能被两个任务同时写（如 /watch 与 watch_video 同时看完同一个视频），
+        # 共用一个 .tmp 会互相把对方的文件改名走（FileNotFoundError）或撞上占用（PermissionError）
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
         # Windows 上刚写完的文件可能被杀毒 / 索引短暂占用，os.replace 会拒绝访问：稍等重试
@@ -82,9 +86,11 @@ class ResultCache:
                     n += 1
                 except OSError:
                     pass
+        # 只清理早已没人写的临时文件：加载时的清理和刚到的写入可能同时进行，新的 .tmp 可能正在被改名
         for p in self.root.glob("*.tmp"):
             try:
-                p.unlink()
+                if now - p.stat().st_mtime > TMP_STALE_SECONDS:
+                    p.unlink()
             except OSError:
                 pass
         return n

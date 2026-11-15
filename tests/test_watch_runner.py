@@ -168,6 +168,36 @@ class ArgvAndEnv(unittest.TestCase):
         self.assertEqual((env["PYTHONUTF8"], env["PYTHONIOENCODING"], env["KEEP"]), ("1", "utf-8", "1"))
 
 
+class FrameBudgetTests(unittest.TestCase):
+    BRIEF = W.FrameDensity(3.0, 8, 20)
+    DETAIL = W.FrameDensity(5.0, 12, 40)
+
+    def test_table(self):
+        # 与 README / config.example.toml 里的对照表一致
+        for secs, brief, detail in ((30, 8, 12), (180, 9, 15), (354, 18, 30), (600, 20, 40), (900, 20, 40)):
+            with self.subTest(secs=secs):
+                self.assertEqual(W.frame_budget(secs, self.BRIEF), brief)
+                self.assertEqual(W.frame_budget(secs, self.DETAIL), detail)
+
+    def test_edges(self):
+        self.assertEqual(W.frame_budget(None, self.DETAIL), 12)  # 时长未知：取下限
+        self.assertEqual(W.frame_budget(0, self.BRIEF), 8)
+        self.assertEqual(W.frame_budget(90, W.FrameDensity(10, 30, 20)), 20)  # 下限大于上限：以上限为准
+        self.assertEqual(W.frame_budget(3600, W.FrameDensity(30, 1, 999)), W.FRAMES_HARD_MAX)
+        self.assertEqual(W.frame_budget(600, W.FrameDensity(0, 5, 40)), 5)
+        self.assertEqual(W.frame_budget(90, W.FrameDensity(1, 0, 0)), 1)  # 结果至少 1
+        self.assertEqual(W.frame_budget(150, W.FrameDensity(1, 1, 40)), 3)  # 2.5 四舍五入
+
+    def test_argv_override(self):
+        s = W.WatchSettings(watch_script="C:/x/watch.py", python_exe="C:/py/python.exe", max_frames=12)
+        f = W.build_watch_argv(s, BV_URL, mode="full", out_dir="C:/o", cookies=None, max_frames=30)
+        self.assertEqual(f[f.index("--max-frames") + 1], "30")
+        f = W.build_watch_argv(s, BV_URL, mode="full", out_dir="C:/o", cookies=None, max_frames=500)
+        self.assertEqual(f[f.index("--max-frames") + 1], str(W.FRAMES_HARD_MAX))
+        p = W.build_watch_argv(s, BV_URL, mode="probe", out_dir="C:/o", cookies=None, max_frames=30)
+        self.assertNotIn("--max-frames", p)
+
+
 class Discover(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))

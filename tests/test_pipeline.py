@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -56,12 +57,16 @@ class PipelineTests(unittest.TestCase):
         else:
             os.environ["FAKE_WATCH_SCENARIO"] = self._old
 
-    def _pipeline(self, backend, job_timeout=120, style="brief", thumbnails=0):
+    def _pipeline(self, backend, job_timeout=120, style="brief", thumbnails=0, frames=None):
         ws = W.WatchSettings(watch_script=str(FAKE_WATCH), python_exe=sys.executable, cookies_file="")
         return P.VideoPipeline(
             watch_settings=ws,
             settings=P.PipelineSettings(
-                job_timeout_seconds=job_timeout, probe_timeout_seconds=60, style=style, thumbnails=thumbnails
+                job_timeout_seconds=job_timeout,
+                probe_timeout_seconds=60,
+                style=style,
+                thumbnails=thumbnails,
+                frames=frames or W.FrameDensity(),
             ),
             runs_root=str(self.tmp / "runs"),
             tools=lambda: {},
@@ -181,6 +186,46 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("12 帧画面 + 字幕", text)
         self.assertIn("之前看过", text)
         self.assertIn("后半部分没有纳入", text)
+
+
+    # ── 按时长算出的帧数上限真的传给了 watch.py 的 full 运行，并记进记录 ──
+
+    def _go_logged(self, scenario, **kw):
+        log = self.tmp / "watch.log"
+        if log.exists():
+            log.unlink()
+        old = os.environ.get("FAKE_WATCH_LOG")
+        os.environ["FAKE_WATCH_LOG"] = str(log)
+        try:
+            out, _, _ = self._go(scenario, **kw)
+        finally:
+            if old is None:
+                os.environ.pop("FAKE_WATCH_LOG", None)
+            else:
+                os.environ["FAKE_WATCH_LOG"] = old
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+        return out, calls
+
+    @staticmethod
+    def _max_frames(calls):
+        full = [c for c in calls if c["mode"] == "full"]
+        return [c["argv"][c["argv"].index("--max-frames") + 1] for c in full]
+
+    def test_short_video_uses_floor(self):
+        out, calls = self._go_logged("short")  # 19 秒：简版默认下限 8
+        self.assertEqual(self._max_frames(calls), ["8"])
+        self.assertEqual(out.record["frame_budget"], 8)
+
+    def test_density_and_detail(self):
+        out, calls = self._go_logged("short", frames=W.FrameDensity(60.0, 1, 40))  # 19 秒 × 每分钟 60 帧 ≈ 19
+        self.assertEqual(self._max_frames(calls), ["19"])
+        out, calls = self._go_logged("short", style="detail", frames=W.FrameDensity(5.0, 12, 40))
+        self.assertEqual(self._max_frames(calls), ["12"])
+
+    def test_transcript_tier_has_no_budget(self):
+        out, calls = self._go_logged("long")
+        self.assertEqual(self._max_frames(calls), [])
+        self.assertEqual(out.record["frame_budget"], 0)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from .jobs import JobOutcome
@@ -26,8 +26,19 @@ from .understanding import (
     VideoMeta,
     clamp_summary,
     encode_thumbnail,
+    even_pick,
 )
-from .watch_runner import FrameInfo, WatchError, WatchReport, WatchRunner, WatchSettings, choose_tier, failure_hint
+from .watch_runner import (
+    FrameDensity,
+    FrameInfo,
+    WatchError,
+    WatchReport,
+    WatchRunner,
+    WatchSettings,
+    choose_tier,
+    failure_hint,
+    frame_budget,
+)
 
 __all__ = [
     "PipelineSettings",
@@ -55,6 +66,7 @@ class PipelineSettings:
     probe_timeout_seconds: float = 90.0
     style: str = STYLE_BRIEF  # brief：给 planner；detail：/watch 指令的详细解读
     thumbnails: int = 0  # detail 时随记录保存几张缩略图（清理临时目录前编码）
+    frames: FrameDensity = field(default_factory=FrameDensity)  # 按时长定抽帧上限（简版、详细版各一套）
 
 
 def cache_key(ref_key: str, style: str = STYLE_BRIEF) -> str:
@@ -64,12 +76,7 @@ def cache_key(ref_key: str, style: str = STYLE_BRIEF) -> str:
 
 def pick_thumbnails(frames: list[FrameInfo], n: int) -> list[FrameInfo]:
     """在帧序列里均匀挑 ``n`` 张（含首尾附近），保持时间顺序。"""
-    if n <= 0 or not frames:
-        return []
-    if len(frames) <= n:
-        return list(frames)
-    step = len(frames) / n
-    return [frames[min(len(frames) - 1, int(step * i + step / 2))] for i in range(n)]
+    return even_pick(frames, n)
 
 
 def _clock(sec: Optional[float]) -> str:
@@ -193,8 +200,10 @@ class VideoPipeline:
                 tier=tier,
             )
             main: WatchReport = rep
+            budget = 0
             if tier == "full":
-                full = await runner.run("full", ref.url, ref.platform, timeout=remaining())
+                budget = frame_budget(rep.duration_s, self.settings.frames)
+                full = await runner.run("full", ref.url, ref.platform, timeout=remaining(), max_frames=budget)
                 if full.report.has_frames or full.report.has_transcript:
                     main = full.report
                 elif not rep.has_transcript:
@@ -237,6 +246,7 @@ class VideoPipeline:
                 "transcript_via": main.transcript_via,
                 "transcript_truncated": truncated,
                 "frame_count": len(main.frames) if saw else 0,
+                "frame_budget": budget,
                 "summary": summary,
                 "style": self.settings.style,
                 "question": question if self.settings.style == STYLE_DETAIL else "",
@@ -252,10 +262,12 @@ class VideoPipeline:
                 except OSError as exc:
                     logger.warning("写缓存失败：%s", exc)
             logger.info(
-                "视频理解完成 %s tier=%s evidence=%s backend=%s 用时=%.0fs%s",
+                "视频理解完成 %s tier=%s evidence=%s 帧=%d/%d backend=%s 用时=%.0fs%s",
                 ref.key_str,
                 tier,
                 main.evidence,
+                len(main.frames),
+                budget,
                 backend,
                 record["elapsed_s"],
                 ("；" + "；".join(notes)) if notes else "",

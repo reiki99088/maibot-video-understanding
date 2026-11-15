@@ -22,10 +22,21 @@ planner 调 watch_video(url / msg_id / question)
 ```
 
 - **分档**：≤15 分钟画面 + 文字稿；≤60 分钟只听文字稿；更长只看标题、简介和现成字幕（不调模型）；直播、取不到时长的拒绝。
+- **抽帧密度**（`[frames]`）：完整观看时，抽帧上限按时长算——时长（分钟）× 每分钟帧数，再夹在下限和上限之间（最多 40）。自主观看和 `/watch` 各一套：
+
+  | 时长 | 自主观看（每分钟 3，8～20） | `/watch`（每分钟 5，12～40） |
+  |---|---|---|
+  | 30 秒 | 8 | 12 |
+  | 3 分钟 | 9 | 15 |
+  | 6 分钟 | 18 | 30 |
+  | 10 分钟 | 20 | 40 |
+  | 15 分钟 | 20 | 40 |
+
+  这只是上限：watch.py 先按镜头切换挑、再去掉几乎重复的画面，画面不怎么动的视频实际会少得多。帧多了 claude CLI 要读更久，超时按帧数自动放宽（以 12 帧为基准，每多一张 +6 秒，最多 600 秒）；internal 后端一次最多附 24 张，帧更多时均匀抽稀。
 - **理解后端**（`understanding.backend`）：
   - `auto`（默认）：先用本机 claude CLI（haiku），失败回落 MaiBot 内部模型。
   - `claude_cli`：只用 claude CLI。claude 只被允许读本次帧目录（`Read(<帧目录>/**)` + `--permission-mode dontAsk`），提示词走 stdin，环境变量按白名单传递，不读取也不复制任何令牌。
-  - `internal`：MaiBot 的 `vlm` 槽位一次发全部帧；失败或没有画面时，用 `utils` 槽位只总结文字稿。
+  - `internal`：MaiBot 的 `vlm` 槽位一次发全部帧（最多 `understanding.max_attached_frames` 张）；失败或没有画面时，用 `utils` 槽位只总结文字稿。
 - **结果缓存**：客观理解按视频（平台 + id + 分P）缓存 30 天，跨群复用；这不是记忆，只是省下重复下载和理解的开销。
 
 ## /watch 指令
@@ -46,7 +57,8 @@ planner 调 watch_video(url / msg_id / question)
 | 理解内容 | 简版，≤1200 字，给 planner 当资料 | 详细版，1500～3500 字，按【概述】【内容时间线】【画面细节】【关键信息】分节 |
 | 谁来说 | 麦麦用自己的口吻回应 | 插件直接发出解读原文，消息被拦截，planner 不再回复 |
 | 长视频 | 45 秒内同步，否则后台看完唤醒 planner | 先回一句“开始看了”，看完直接发 |
-| 截图 | 无 | 均匀挑几张帧附上（`command.thumbnails`，默认 6） |
+| 抽帧 | 每分钟 3 帧，8～20 | 每分钟 5 帧，12～40（看得更细） |
+| 截图 | 无 | 从抽到的帧里均匀挑几张附上（`command.thumbnails`，默认 6） |
 
 两条路径共用链接定位、群白名单、每日配额与冷却、排队、watch.py 和理解后端；缓存分开存（详细版键带 `#detail`），但 planner 的工具在简版缺失时也会用详细版（截短到 2800 字）。
 
@@ -77,7 +89,7 @@ planner 调 watch_video(url / msg_id / question)
 
 ## 配置
 
-首次加载会生成 `config.toml`，各项说明见 [config.example.toml](config.example.toml)。重点：
+首次加载会生成 `config.toml`，各项说明见 [config.example.toml](config.example.toml)。配置版本 1.1.0 起用 `[frames]` 取代了原来的 `watch.max_frames`（固定 12）；宿主升级旧配置时会保留群白名单等已有设置，删掉 `max_frames`。重点：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
@@ -86,8 +98,12 @@ planner 调 watch_video(url / msg_id / question)
 | `limits.sync_wait_seconds` | 45 | 同步等待预算，超出转后台 |
 | `limits.daily_quota` | 30 | 每天新看视频上限（缓存命中不计） |
 | `limits.per_stream_cooldown_seconds` | 60 | 同一聊天两次新观看的最小间隔 |
+| `frames.brief_per_minute` / `brief_min` / `brief_max` | 3 / 8 / 20 | 自主观看的抽帧密度与上下限 |
+| `frames.detail_per_minute` / `detail_min` / `detail_max` | 5 / 12 / 40 | `/watch` 的抽帧密度与上下限 |
 | `understanding.backend` | `auto` | `auto` / `claude_cli` / `internal` |
+| `understanding.max_attached_frames` | 24 | internal 后端一次最多附几张图 |
 | `claude_cli.max_budget_usd` | 0.3 | 单次调用花费上限 |
+| `claude_cli.extra_seconds_per_frame` | 6 | 超过 12 帧时每多一张放宽的超时（秒），最多放宽到 600 秒 |
 | `command.enabled` | `true` | 是否启用 `/watch` |
 | `command.output` | `forward` | `forward` / `image` / `text` |
 | `command.thumbnails` | 6 | 附带几张画面截图（0 = 不带） |

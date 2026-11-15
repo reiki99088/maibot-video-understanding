@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -246,11 +247,16 @@ class CacheTests(unittest.TestCase):
         c = C.ResultCache(self.tmp / "cache", ttl_days=1)
         run(c.put("old", {"summary": "x", "created_at": time.time() - 3 * 86400}))
         run(c.put("new", {"summary": "y"}))
-        (self.tmp / "cache" / "junk.tmp").write_text("x")
+        junk, fresh = self.tmp / "cache" / "junk.tmp", self.tmp / "cache" / "writing.tmp"
+        junk.write_text("x")
+        fresh.write_text("x")
+        stale = time.time() - C.TMP_STALE_SECONDS - 60
+        os.utime(junk, (stale, stale))
         self.assertIsNone(run(c.get("old")))
         self.assertEqual(run(c.purge()), 1)
         self.assertIsNotNone(run(c.get("new")))
-        self.assertFalse((self.tmp / "cache" / "junk.tmp").exists())
+        self.assertFalse(junk.exists())  # 中断留下的旧临时文件清掉
+        self.assertTrue(fresh.exists())  # 可能正在写的新临时文件不动
 
     def test_corrupt_and_version(self):
         c = C.ResultCache(self.tmp / "cache")
@@ -263,6 +269,17 @@ class CacheTests(unittest.TestCase):
         p.write_text("{bad", encoding="utf-8")
         self.assertIsNone(run(c.get("k")))
         self.assertIsNone(run(C.ResultCache(self.tmp / "missing").get("k")))
+
+    def test_concurrent_puts_same_key(self):
+        # 同一个键被多个任务同时写：每次写入用自己的临时文件，不会互相改名走或撞占用
+        c = C.ResultCache(self.tmp / "cache")
+
+        async def go():
+            await asyncio.gather(*(c.put("same", {"summary": f"第{i}版"}) for i in range(16)))
+
+        run(go())
+        self.assertIn(run(c.get("same"))["summary"], {f"第{i}版" for i in range(16)})
+        self.assertEqual([p.suffix for p in (self.tmp / "cache").iterdir()], [".json"])  # 没留下临时文件
 
 
 class AccessTests(unittest.TestCase):

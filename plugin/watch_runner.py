@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -40,6 +41,9 @@ __all__ = [
     "kill_process_tree",
     "parse_report",
     "choose_tier",
+    "FrameDensity",
+    "frame_budget",
+    "FRAMES_HARD_MAX",
     "failure_hint",
     "WatchRunner",
     "cleanup_dir",
@@ -68,7 +72,7 @@ class WatchSettings:
     python_exe: str = ""  # 空 = sys.executable（即 MaiBot 的 python-env）
     extra_path_dirs: list[str] = field(default_factory=list)
     cookies_file: str = "~/.config/watch/www.bilibili.com_cookies.txt"
-    max_frames: int = 12
+    max_frames: int = 12  # 没按时长算出帧数时的兜底值；正常由 frame_budget 按每次的时长给出
     resolution: int = 512
     probe_timeout_seconds: int = 90
     full_max_minutes: float = 15.0
@@ -465,6 +469,31 @@ def choose_tier(duration_s: Optional[float], settings: WatchSettings, *, is_live
     return "metadata"
 
 
+FRAMES_HARD_MAX = 40  # 单个视频最多抽多少帧（配置项的上界也是它）
+
+
+@dataclass
+class FrameDensity:
+    """按时长定抽帧上限：``时长（分钟）× per_minute``，再夹在 ``[min_frames, max_frames]`` 之间。"""
+
+    per_minute: float = 3.0
+    min_frames: int = 8
+    max_frames: int = 20
+
+
+def frame_budget(duration_s: Optional[float], density: FrameDensity) -> int:
+    """这次最多抽多少帧。只是上限：watch.py 先按镜头切换挑、再去掉几乎重复的画面，静态视频会更少。
+
+    时长未知时取下限；下限大于上限时以上限为准；结果总在 ``[1, FRAMES_HARD_MAX]``。
+    """
+    hi = max(1, min(FRAMES_HARD_MAX, int(density.max_frames)))
+    lo = max(1, min(hi, int(density.min_frames)))
+    if not duration_s or duration_s <= 0:
+        return lo
+    n = math.floor(duration_s / 60.0 * max(0.0, float(density.per_minute)) + 0.5)
+    return max(lo, min(hi, n))
+
+
 _HINTS = (
     ("requires authentication", "auth", "这个视频需要登录或权限才能看（可能是会员专享、已删除或仅粉丝可见）"),
     ("rate limiting", "rate_limit", "视频网站暂时限制了访问频率，过一会儿再试"),
@@ -530,10 +559,12 @@ def build_watch_argv(
     mode: str,
     out_dir: str,
     cookies: Optional[str],
+    max_frames: Optional[int] = None,
 ) -> list[str]:
     """``mode``：``probe``（transcript + no-whisper）、``full``（efficient 抽帧）、``transcript``。
 
     ``cookies=None`` 时传 ``--cookies ""``，屏蔽 ``.env`` 里配置的 B站 jar。
+    ``max_frames`` 只用于 ``full``；不传则用 ``settings.max_frames``。
     """
     if not url.startswith("https://"):
         raise WatchError("内部错误：只允许传规范化后的 https URL", "internal")
@@ -545,7 +576,7 @@ def build_watch_argv(
             "--detail",
             "efficient",
             "--max-frames",
-            str(int(settings.max_frames)),
+            str(max(1, min(FRAMES_HARD_MAX, int(max_frames or settings.max_frames)))),
             "--resolution",
             str(int(settings.resolution)),
         ]
@@ -607,12 +638,16 @@ class WatchRunner:
             self._env = build_watch_env(dirs)
         return self._env
 
-    async def run(self, mode: str, url: str, platform: str, *, timeout: float) -> WatchRun:
+    async def run(
+        self, mode: str, url: str, platform: str, *, timeout: float, max_frames: Optional[int] = None
+    ) -> WatchRun:
         await asyncio.to_thread(self._prepare)
         out_dir = self.run_dir / mode
         await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
         cookies = await asyncio.to_thread(self._copy_cookies, platform)
-        argv = build_watch_argv(self.settings, url, mode=mode, out_dir=str(out_dir), cookies=cookies)
+        argv = build_watch_argv(
+            self.settings, url, mode=mode, out_dir=str(out_dir), cookies=cookies, max_frames=max_frames
+        )
         try:
             proc = await run_process(argv, timeout=timeout, cwd=str(self.run_dir), env=self.env())
         finally:

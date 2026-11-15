@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import io
 import json
 import logging
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
-from .watch_runner import WatchReport, run_process
+from .watch_runner import FrameInfo, WatchReport, run_process
 
 __all__ = [
     "UnderstandingSettings",
@@ -43,6 +44,7 @@ __all__ = [
     "Understander",
     "encode_frames",
     "encode_thumbnail",
+    "even_pick",
     "STYLE_BRIEF",
     "STYLE_DETAIL",
     "DETAIL_SECTIONS",
@@ -51,6 +53,19 @@ __all__ = [
 logger = logging.getLogger("plugin.local.video-understanding.understanding")
 
 LLMGenerate = Callable[..., Awaitable[dict[str, Any]]]
+
+CLAUDE_TIMEOUT_BASE_FRAMES = 12  # claude_cli.timeout_seconds 是按 12 帧定的
+CLAUDE_TIMEOUT_CAP_SECONDS = 600.0
+
+
+def even_pick(items: Sequence[Any], n: int) -> list[Any]:
+    """均匀挑 ``n`` 个（每段取中间那个），保持原顺序；不够 ``n`` 个时全部返回。"""
+    if n <= 0 or not items:
+        return []
+    if len(items) <= n:
+        return list(items)
+    step = len(items) / n
+    return [items[min(len(items) - 1, int(step * i + step / 2))] for i in range(n)]
 
 
 STYLE_BRIEF = "brief"  # 给 planner 的简版（≤1200 字）
@@ -71,6 +86,7 @@ class UnderstandingSettings:
     frame_max_side: int = 768
     frame_quality: int = 80
     frames_b64_budget_bytes: int = 8 * 1024 * 1024
+    max_attached_frames: int = 24  # internal 后端一次请求最多附几张图（有的视觉模型限制图片张数）
     summary_max_chars: int = 2400
 
 
@@ -81,6 +97,13 @@ class ClaudeCliSettings:
     timeout_seconds: int = 240
     max_budget_usd: float = 0.3
     max_retries: int = 2  # CLAUDE_CODE_MAX_RETRIES；网关不通时 CLI 默认会长时间重试
+    extra_seconds_per_frame: float = 6.0  # 帧数超过 12 张时，每多一张放宽的超时（秒）
+
+    def timeout_for(self, frame_count: int) -> float:
+        """claude 逐张 Read 帧图，帧越多越慢：以 12 帧为基准按张放宽，最多放宽到 600 秒（基础值更大时以基础值为准）。"""
+        base = float(self.timeout_seconds)
+        extra = max(0, int(frame_count) - CLAUDE_TIMEOUT_BASE_FRAMES) * max(0.0, float(self.extra_seconds_per_frame))
+        return min(base + extra, max(base, CLAUDE_TIMEOUT_CAP_SECONDS))
 
 
 @dataclass
@@ -167,7 +190,10 @@ def build_prompt(
     else:
         req = _brief_requirements(has_frames, bool(transcript), q)
     if has_frames and frames_mode == "paths":
-        req.append("- 先用 Read 工具按顺序查看下面列出的每一张帧图片，再动笔。")
+        req.append(
+            "- 先用 Read 工具查看下面列出的每一张帧图片，全部看完再动笔；"
+            "可以在一次回复里同时发起多个 Read（比如一次 6～8 张），不必一张一张来回。"
+        )
 
     data = [begin, f"平台：{_PLATFORM.get(meta.platform, meta.platform)}", f"链接：{meta.canonical_url}"]
     if meta.title:
@@ -467,7 +493,7 @@ class ClaudeCliBackend:
             transcript_char_limit=settings.transcript_char_limit,
             style=settings.style,
         )
-        result = await self.run(prompt, frames_dir)
+        result = await self.run(prompt, frames_dir, timeout=self.settings.timeout_for(len(frames) if frames_dir else 0))
         notes = [f"claude turns={result.num_turns}"]
         if result.permission_denials:
             notes.append(f"permission_denials={len(result.permission_denials)}")
@@ -555,6 +581,10 @@ class InternalBackend:
         started = time.monotonic()
         notes: list[str] = []
         frames = report.frames if report else []
+        if frames and len(frames) > max(1, int(settings.max_attached_frames)):
+            picked = even_pick(frames, max(1, int(settings.max_attached_frames)))
+            notes.append(f"帧数超过单次请求上限，{len(frames)} 帧均匀抽为 {len(picked)} 帧")
+            frames = picked
         if frames:
             encoded = await asyncio.to_thread(
                 encode_frames,
@@ -564,9 +594,11 @@ class InternalBackend:
                 budget=settings.frames_b64_budget_bytes,
             )
             if encoded:
+                # 提示词里的"共 N 张"要和实际附上的张数一致（抽稀、读失败都会变少）
+                attached = dataclasses.replace(report, frames=[FrameInfo("", t, "") for t, _ in encoded])
                 text_prompt, truncated = build_prompt(
                     meta,
-                    report,
+                    attached,
                     question=question,
                     frames_mode="attached",
                     transcript_char_limit=settings.transcript_char_limit,

@@ -4,7 +4,7 @@
 
 [plugin]
 enabled = true
-config_version = "1.0.0"   # 勿改
+config_version = "1.1.0"   # 勿改
 
 [access]
 # 允许使用 watch_video 的 QQ 群号（字符串）。留空 = 对所有群关闭（默认）。
@@ -16,8 +16,17 @@ allow_private = false       # 私聊是否开放
 watch_script = "~/.agents/skills/watch/scripts/watch.py"
 extra_path_dirs = []        # 留空：自动从 PATH 与 WinGet 目录找 yt-dlp / ffmpeg / ffprobe / deno
 cookies_file = "~/.config/watch/www.bilibili.com_cookies.txt"  # 只用于 B站；每次复制一份到临时目录，用完即删
-max_frames = 12
 resolution = 512
+
+[frames]
+# 抽帧上限按时长算：时长（分钟）× 每分钟帧数，再夹在下限和上限之间（最多 40）。
+# 只是上限：watch.py 先按镜头切换挑、再去掉几乎重复的画面，静态视频实际会更少。只对 ≤15 分钟、完整观看的视频生效。
+brief_per_minute = 3.0      # 麦麦自主观看（watch_video）：30 秒→8，6 分钟→18，7 分钟起→20
+brief_min = 8
+brief_max = 20
+detail_per_minute = 5.0     # /watch 详细解读：30 秒→12，6 分钟→30，8 分钟起→40
+detail_min = 12
+detail_max = 40
 
 [limits]
 full_max_minutes = 15.0          # ≤15 分钟：画面 + 文字稿
@@ -38,11 +47,13 @@ text_task = "utils"
 max_tokens = 1500
 timeout_seconds = 300
 transcript_char_limit = 30000
+max_attached_frames = 24    # internal 后端一次最多附几张图；帧更多时均匀抽稀
 
 [claude_cli]
 executable = ""             # 留空：自动取 %LOCALAPPDATA%\Claude-3p\claude-code 下最新版本
 model = "haiku"
-timeout_seconds = 240
+timeout_seconds = 240       # 按 12 帧定
+extra_seconds_per_frame = 6.0  # 帧数超过 12 张时每多一张放宽几秒；放宽后最多 600 秒
 max_budget_usd = 0.3
 max_retries = 2
 

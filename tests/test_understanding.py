@@ -370,6 +370,55 @@ class InternalBackendTests(unittest.TestCase):
         self.assertEqual(len(missing), 1)
 
 
+class FrameScaling(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vu-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_even_pick(self):
+        self.assertEqual(U.even_pick(list(range(10)), 5), [1, 3, 5, 7, 9])
+        self.assertEqual(U.even_pick([1, 2], 5), [1, 2])
+        self.assertEqual(U.even_pick([1, 2], 0), [])
+
+    def test_claude_timeout_for(self):
+        s = U.ClaudeCliSettings(timeout_seconds=240, extra_seconds_per_frame=6)
+        self.assertEqual(s.timeout_for(0), 240)
+        self.assertEqual(s.timeout_for(12), 240)
+        self.assertEqual(s.timeout_for(30), 240 + 18 * 6)
+        self.assertEqual(s.timeout_for(40), 240 + 28 * 6)
+        self.assertEqual(s.timeout_for(200), 600)  # 放宽有封顶
+        self.assertEqual(U.ClaudeCliSettings(timeout_seconds=700).timeout_for(40), 700)  # 基础值更大时以基础值为准
+        self.assertEqual(U.ClaudeCliSettings(timeout_seconds=240, extra_seconds_per_frame=0).timeout_for(40), 240)
+
+    def test_claude_run_uses_scaled_timeout_and_parallel_hint(self):
+        fdir = self.tmp / "frames"
+        fdir.mkdir()
+        ok = {"type": "result", "subtype": "success", "is_error": False, "result": "ok"}
+        fake = FakeRunProcess(W.ProcessResult(0, json.dumps(ok), ""))
+        orig = U.run_process
+        U.run_process = fake
+        self.addCleanup(setattr, U, "run_process", orig)
+        b = U.ClaudeCliBackend(U.ClaudeCliSettings(timeout_seconds=240), executable="C:/fake/claude.exe")
+        run(b.understand(META, make_report(fdir, 30), "", U.UnderstandingSettings()))
+        self.assertEqual(fake.calls[0]["timeout"], 240 + 18 * 6)
+        self.assertIn("同时发起多个 Read", fake.calls[0]["stdin"].decode("utf-8"))
+
+    def test_internal_caps_attached_frames(self):
+        fdir = self.tmp / "frames"
+        write_jpegs(fdir, 30, size=(64, 36))
+        llm = FakeLLM([{"success": True, "response": "视觉总结"}])
+        settings = U.UnderstandingSettings(max_attached_frames=24)
+        u = run(U.InternalBackend(llm).understand(META, make_report(fdir, 30), "", settings))
+        parts = llm.calls[0][0][1]["content"]
+        self.assertEqual(sum(1 for p in parts if p["type"] == "image_url"), 24)
+        self.assertIn("共 24 张", parts[0]["text"])  # 提示词里的张数与实际附图一致
+        self.assertTrue(any("30 帧均匀抽为 24 帧" in n for n in u.notes))
+        llm = FakeLLM([{"success": True, "response": "ok"}])
+        u = run(U.InternalBackend(llm).understand(META, make_report(fdir, 5), "", settings))
+        self.assertIn("共 5 张", llm.calls[0][0][1]["content"][0]["text"])
+        self.assertEqual(u.notes, [])
+
+
 class FakeBackend:
     def __init__(self, name, result=None, exc=None):
         self.name, self.result, self.exc, self.calls = name, result, exc, 0

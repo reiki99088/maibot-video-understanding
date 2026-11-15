@@ -9,6 +9,9 @@
   ``--out`` 把记录、合并转发节点和卡片 HTML 存到目录；``--render`` 再用本机 Playwright 把卡片渲染成 PNG
   （与宿主 render.html2png 同样的 #card 截图，用来看卡片效果）。
 
+- ``--frames N``：固定抽帧上限为 N（对比不同帧数的效果用）；不传则按插件默认的抽帧密度
+  （简版每分钟 3 帧、8～20；``--detail`` 每分钟 5 帧、12～40）。
+
 - ``--strip-path``：子进程 PATH 只保留系统目录，模拟 MaiBot 进程里没有 yt-dlp / deno 的情况，
   验证插件自己发现并前置工具目录（M0 第 2 项）。
 - 不发任何消息；理解后端只用 claude_cli（internal 需要 MaiBot 进程内的 ctx.llm，不在这里测）。
@@ -53,13 +56,23 @@ async def run_one(text: str, args: argparse.Namespace, root: Path, tools: dict) 
     ref = ok_refs[0]
     ws = watch_runner.WatchSettings()
     style = understanding.STYLE_DETAIL if args.detail else understanding.STYLE_BRIEF
+    if args.frames:
+        density = watch_runner.FrameDensity(0, args.frames, args.frames)
+    elif args.detail:
+        density = watch_runner.FrameDensity(5.0, 12, 40)
+    else:
+        density = watch_runner.FrameDensity(3.0, 8, 20)
     us = understanding.UnderstandingSettings(backend="claude_cli", style=style)
     if args.detail:
         us.summary_max_chars = 6000
     pl = pipeline.VideoPipeline(
         watch_settings=ws,
         settings=pipeline.PipelineSettings(
-            job_timeout_seconds=900, probe_timeout_seconds=90, style=style, thumbnails=6 if args.detail else 0
+            job_timeout_seconds=900,
+            probe_timeout_seconds=90,
+            style=style,
+            thumbnails=6 if args.detail else 0,
+            frames=density,
         ),
         runs_root=str(root / "runs"),
         tools=lambda: tools,
@@ -75,7 +88,8 @@ async def run_one(text: str, args: argparse.Namespace, root: Path, tools: dict) 
     if outcome.record:
         r = outcome.record
         print(
-            f"tier={r['tier']} evidence={r['evidence']} backend={r['backend']} frames={r['frame_count']} "
+            f"tier={r['tier']} evidence={r['evidence']} backend={r['backend']} "
+            f"frames={r['frame_count']}/{r.get('frame_budget')} "
             f"transcript_via={r['transcript_via']!r} cost={r['cost_usd']} truncated={r['transcript_truncated']}"
         )
     print("-" * 70)
@@ -127,6 +141,7 @@ async def main() -> int:
     ap.add_argument("--detail", action="store_true", help="走 /watch 的详细解读")
     ap.add_argument("--out", default="", help="--detail 时保存记录 / 卡片的目录")
     ap.add_argument("--render", action="store_true", help="--detail --out 时用本机 Playwright 渲染卡片 PNG")
+    ap.add_argument("--frames", type=int, default=0, help="固定抽帧上限（对比用）；默认按抽帧密度")
     args = ap.parse_args()
 
     if args.strip_path:

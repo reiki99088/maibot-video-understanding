@@ -87,7 +87,7 @@ def make_plugin(
     p = M.create_plugin()
     p.set_plugin_config(
         {
-            "plugin": {"enabled": True, "config_version": "1.0.0"},
+            "plugin": {"enabled": True, "config_version": "1.1.0"},
             "access": {"allowed_groups": list(groups), "allow_private": False},
             "watch": {"watch_script": str(FAKE_WATCH), "cookies_file": ""},
             "limits": {"sync_wait_seconds": sync_wait, "per_stream_cooldown_seconds": cooldown, "daily_quota": quota},
@@ -155,6 +155,12 @@ class LoadAndManifest(unittest.TestCase):
         self.assertEqual(cfg.claude_cli.model, "haiku")
         self.assertEqual(cfg.limits.sync_wait_seconds, 45)
         self.assertEqual((cfg.command.enabled, cfg.command.output, cfg.command.thumbnails), (True, "forward", 6))
+        self.assertEqual(cfg.plugin.config_version, "1.1.0")
+        f = cfg.frames
+        self.assertEqual((f.brief_per_minute, f.brief_min, f.brief_max), (3.0, 8, 20))
+        self.assertEqual((f.detail_per_minute, f.detail_min, f.detail_max), (5.0, 12, 40))
+        self.assertEqual((cfg.understanding.max_attached_frames, cfg.claude_cli.extra_seconds_per_frame), (24, 6.0))
+        self.assertNotIn("max_frames", cfg.watch.model_dump())
         example = tomllib.loads((PLUGIN_DIR / "config.example.toml").read_text(encoding="utf-8"))
         parsed = M.VideoUnderstandingConfig.model_validate(example)
         self.assertEqual(parsed.model_dump(), cfg.model_dump())  # 示例与默认值一致
