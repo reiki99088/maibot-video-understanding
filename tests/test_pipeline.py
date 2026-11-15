@@ -156,9 +156,32 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual((out.record["style"], out.record["question"]), ("brief", ""))
         self.assertNotIn("thumbs", out.record)
 
+    def test_detail_length_recorded(self):
+        os.environ["FAKE_WATCH_SCENARIO"] = "short"
+        backend = RecordingBackend()
+        pipe = self._pipeline(backend, style="detail")
+        pipe.settings.detail_level = "brief"
+        pipe.understander = U.Understander(
+            U.UnderstandingSettings(backend="claude_cli", style="detail", detail_level="brief", length=mod("length_plan").LengthRatio(0.05, 150, 1200)),
+            claude=backend,
+        )
+        ref = L.classify_url(BV)
+        out = run(pipe.process(ref, ""))
+        self.assertTrue(out.ok, out.content)
+        rec = out.record
+        self.assertEqual(rec["detail_level"], "brief")
+        self.assertGreater(rec["material_chars"], 0)
+        self.assertGreaterEqual(rec["target_chars"], 100)
+        self.assertIsNotNone(run(self.cache.get(P.cache_key(ref.key_str, "detail", "brief"))))
+        self.assertIsNone(run(self.cache.get(P.cache_key(ref.key_str, "detail", "standard"))))
+
     def test_cache_key_and_pick_thumbnails(self):
         self.assertEqual(P.cache_key("bilibili:BV1:p1"), "bilibili:BV1:p1")
-        self.assertEqual(P.cache_key("bilibili:BV1:p1", "detail"), "bilibili:BV1:p1#detail")
+        self.assertEqual(P.cache_key("bilibili:BV1:p1", "detail"), "bilibili:BV1:p1#detail-standard")
+        self.assertEqual(P.cache_key("bilibili:BV1:p1", "detail", "full"), "bilibili:BV1:p1#detail")  # 沿用旧键
+        self.assertEqual(P.cache_key("bilibili:BV1:p1", "detail", "brief"), "bilibili:BV1:p1#detail-brief")
+        self.assertEqual(P.cache_key("bilibili:BV1:p1", "detail", "bogus"), "bilibili:BV1:p1#detail-standard")
+        self.assertEqual(P.cache_key("bilibili:BV1:p1", "brief", "full"), "bilibili:BV1:p1")
         frames = [W.FrameInfo(f"f{i}", f"00:{i:02d}", "uniform") for i in range(12)]
         picked = P.pick_thumbnails(frames, 4)
         self.assertEqual([f.path for f in picked], ["f1", "f4", "f7", "f10"])

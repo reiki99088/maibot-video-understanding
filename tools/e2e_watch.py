@@ -39,6 +39,12 @@ understanding = mod("understanding")
 pipeline = mod("pipeline")
 result_cache = mod("result_cache")
 detail = mod("detail")
+length_plan = mod("length_plan")
+LEVEL_DEFAULTS = {
+    "brief": length_plan.LengthRatio(0.05, 150, 1200),
+    "standard": length_plan.LengthRatio(0.2, 300, 4000),
+    "full": length_plan.LengthRatio(0.4, 500, 6000),
+}
 
 
 async def run_one(text: str, args: argparse.Namespace, root: Path, tools: dict) -> bool:
@@ -64,7 +70,9 @@ async def run_one(text: str, args: argparse.Namespace, root: Path, tools: dict) 
         density = watch_runner.FrameDensity(3.0, 8, 20)
     us = understanding.UnderstandingSettings(backend="claude_cli", style=style)
     if args.detail:
-        us.summary_max_chars = 6000
+        us.summary_max_chars = 9000
+        us.detail_level = args.level
+        us.length = LEVEL_DEFAULTS[args.level]
     pl = pipeline.VideoPipeline(
         watch_settings=ws,
         settings=pipeline.PipelineSettings(
@@ -73,6 +81,7 @@ async def run_one(text: str, args: argparse.Namespace, root: Path, tools: dict) 
             style=style,
             thumbnails=6 if args.detail else 0,
             frames=density,
+            detail_level=args.level,
         ),
         runs_root=str(root / "runs"),
         tools=lambda: tools,
@@ -92,6 +101,8 @@ async def run_one(text: str, args: argparse.Namespace, root: Path, tools: dict) 
             f"frames={r['frame_count']}/{r.get('frame_budget')} "
             f"transcript_via={r['transcript_via']!r} cost={r['cost_usd']} truncated={r['transcript_truncated']}"
         )
+        if r.get("target_chars"):
+            print(f"篇幅={r.get('detail_level')} 素材={r.get('material_chars')}字 目标={r['target_chars']}字 实际={len(r.get('summary') or '')}字")
     print("-" * 70)
     if args.detail and outcome.ok and outcome.record:
         await show_detail(outcome.record, args)
@@ -142,6 +153,7 @@ async def main() -> int:
     ap.add_argument("--out", default="", help="--detail 时保存记录 / 卡片的目录")
     ap.add_argument("--render", action="store_true", help="--detail --out 时用本机 Playwright 渲染卡片 PNG")
     ap.add_argument("--frames", type=int, default=0, help="固定抽帧上限（对比用）；默认按抽帧密度")
+    ap.add_argument("--level", choices=list(LEVEL_DEFAULTS), default="standard", help="--detail 的篇幅档位（默认比例与插件默认配置一致）")
     args = ap.parse_args()
 
     if args.strip_path:

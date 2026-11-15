@@ -22,6 +22,7 @@ from .understanding import DETAIL_SECTIONS
 __all__ = [
     "COMMAND_PATTERN",
     "COMMAND_HELP",
+    "split_level",
     "parse_command",
     "split_arg",
     "is_help",
@@ -45,10 +46,14 @@ COMMAND_HELP = (
     "· 回复一条带视频链接或B站分享卡片的消息，再发 /watch\n"
     "· /watch 链接 你的问题 —— 解读里会单独回答这个问题\n"
     "· 只发 /watch —— 看最近一条视频\n"
+    "· /watch 简 链接、/watch 详 链接 —— 这次写得更短 / 更细（篇幅按视频本身的信息量算）\n"
     "支持 B站 / YouTube 普通视频；不支持直播、动态、专栏、播放列表。"
 )
 
 _HELP_WORDS = {"help", "-h", "--help", "?", "？", "帮助", "用法"}
+# 参数开头单独的一个词临时换篇幅档位（后面必须是空白或结尾，「简单说说」这种不算）
+_LEVEL_WORDS = {"简": "brief", "简要": "brief", "短": "brief", "标准": "standard", "详": "full", "详细": "full", "详尽": "full"}
+_LEVEL_RE = re.compile(r"^(" + "|".join(sorted(map(re.escape, _LEVEL_WORDS), key=len, reverse=True)) + r")(?=\s|$)")
 _CMD_RE = re.compile(r"(?:^|(?<=[\s\]]))/watch(?=\s|$)")
 _REPLY_PREFIX_RE = re.compile(r"^\[回复[\s\S]*\]$")
 _MENTION_RE = re.compile(r"@\S+")
@@ -85,6 +90,15 @@ def parse_command(text: str) -> Optional[str]:
 
 def is_help(arg: str) -> bool:
     return arg.strip().lower() in _HELP_WORDS
+
+
+def split_level(arg: str) -> tuple[Optional[str], str]:
+    """``(档位或 None, 去掉档位词后的参数)``。"""
+    arg = (arg or "").strip()
+    m = _LEVEL_RE.match(arg)
+    if not m:
+        return None, arg
+    return _LEVEL_WORDS[m.group(1)], arg[m.end() :].strip()
 
 
 def split_arg(arg: str) -> tuple[str, str]:
@@ -452,7 +466,7 @@ def _keys_html(body: str) -> str:
     return "<div class='keys'>" + "".join(cards) + "</div>"
 
 
-def card_html(rec: dict[str, Any], *, from_cache: bool = False, max_chars: int = 6000) -> str:
+def card_html(rec: dict[str, Any], *, from_cache: bool = False, max_chars: int = 9000) -> str:
     """整页 HTML（无外链资源，截图用 data URI），由宿主 ``render.html2png`` 以 ``#card`` 截图。"""
     accent = _ACCENT.get(str(rec.get("platform") or ""), "#3370ff")
     title = str(rec.get("title") or "（无标题）")

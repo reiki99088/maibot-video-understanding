@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+from .length_plan import DEFAULT_LEVEL, LengthPlan, LengthRatio, measure, plan_length, summary_limit
 from .watch_runner import FrameInfo, WatchReport, run_process
 
 __all__ = [
@@ -88,6 +89,9 @@ class UnderstandingSettings:
     frames_b64_budget_bytes: int = 8 * 1024 * 1024
     max_attached_frames: int = 24  # internal 后端一次请求最多附几张图（有的视觉模型限制图片张数）
     summary_max_chars: int = 2400
+    detail_level: str = DEFAULT_LEVEL  # 详细版的篇幅档位：brief | standard | full
+    length: LengthRatio = field(default_factory=LengthRatio)  # 该档位的压缩比与上下限
+    length_plan: Optional[LengthPlan] = None  # 每次理解时由 Understander 按素材量算出
 
 
 @dataclass
@@ -128,6 +132,7 @@ class Understanding:
     cost_usd: Optional[float] = None
     elapsed: float = 0.0
     notes: list[str] = field(default_factory=list)  # 给日志/审计的补充（例如回落原因）
+    length_plan: Optional[LengthPlan] = None  # 详细版：素材量与目标字数
 
 
 class BackendError(Exception):
@@ -176,6 +181,7 @@ def build_prompt(
     transcript_char_limit: int = 30000,
     nonce: Optional[str] = None,
     style: str = STYLE_BRIEF,
+    plan: Optional[LengthPlan] = None,
 ) -> tuple[str, bool]:
     """返回 ``(提示词, 文字稿是否被截断)``。资料区用随机边界，防止字幕里伪造"资料区结束"。"""
     tag = nonce or secrets.token_hex(4)
@@ -186,7 +192,15 @@ def build_prompt(
     has_frames = bool(frames) and frames_mode != "none"
     q = _clean(question, 200)
     if style == STYLE_DETAIL:
-        req = _detail_requirements(has_frames, bool(transcript), q)
+        if plan is None:
+            material = measure(
+                report.transcript_segments if report else [],
+                len(frames) if has_frames else 0,
+                meta.description,
+                transcript_char_limit=transcript_char_limit,
+            )
+            plan = plan_length(material, LengthRatio())
+        req = _detail_requirements(has_frames, bool(transcript), q, plan)
     else:
         req = _brief_requirements(has_frames, bool(transcript), q)
     if has_frames and frames_mode == "paths":
@@ -242,24 +256,44 @@ def _brief_requirements(has_frames: bool, has_transcript: bool, q: str) -> list[
     return req
 
 
-def _detail_requirements(has_frames: bool, has_transcript: bool, q: str) -> list[str]:
-    """详细解读：直接发到群里给没看过视频的人读，按固定小标题分段，便于拆成合并转发的各节。"""
+def _material_text(plan: LengthPlan) -> str:
+    m = plan.material
+    parts = []
+    if m.transcript_chars:
+        parts.append(f"文字稿约 {m.transcript_chars} 字")
+    if m.frames:
+        parts.append(f"{m.frames} 个不同画面")
+    if m.description_chars:
+        parts.append(f"简介约 {m.description_chars} 字")
+    return "、".join(parts) or "很少"
+
+
+def _detail_requirements(has_frames: bool, has_transcript: bool, q: str, plan: LengthPlan) -> list[str]:
+    """详细解读：直接发到群里给没看过视频的人读，按固定小标题分段，便于拆成合并转发的各节。
+
+    篇幅按素材量压缩（见 length_plan）：提示词里给出素材量、目标字数和各节条数。
+    """
     req = [
         "请理解下面这个视频，写一份详细的内容解读。它会原样发到群聊里，给没看过这个视频的人读。",
         "",
         "输出要求：",
         "- 简体中文；客观准确，不要个人评价，不要角色扮演口吻，不要寒暄和开场白。",
         "- 纯文本：不要用 Markdown（不要 #、**、表格、代码块）；列表每项用「· 」开头。",
-        "- 总长 1500～3500 字；视频本身信息少就写短，不要注水、不要重复。",
+        f"- 篇幅：这次的素材有{_material_text(plan)}。全文写 {plan.low}～{plan.high} 字（目标约 {plan.target} 字）；"
+        f"素材重复多、水分大时可以更短，但不要超过 {plan.high} 字；不要注水、不要重复，挑最重要的写。"
+        "字数是硬要求：宁可少写几条，也不要超；写完自己估一下总字数。",
         "- 按下面的小标题分段；小标题单独占一行，原样写成【小标题】，顺序不变：",
-        "【概述】2～4 句话说清这是什么视频、主要讲了什么、最后的结论或结果。",
-        "【内容时间线】按时间顺序分段讲述，每段以 [MM:SS] 开头，写清这一段发生了什么、说了什么；"
-        "要具体到观点、步骤、数字和名字，不要只写「介绍了某某」。",
+        f"【概述】约 {plan.overview_chars} 字，说清这是什么视频、主要讲了什么、最后的结论或结果。",
+        f"【内容时间线】按时间顺序分段讲述，最多 {plan.timeline_entries} 段、每段约 {plan.entry_chars} 字，相近的内容合并成一段；每段以 [MM:SS] 开头，"
+        "写清这一段发生了什么、说了什么；要具体到观点、步骤、数字和名字，不要只写「介绍了某某」。",
     ]
     if has_frames:
-        req.append("【画面细节】只有看画面才知道的信息：人物外观与动作、场景、画面里的文字和图表、字幕没提到的关键画面。")
+        req.append(
+            f"【画面细节】最多 {max(1, plan.visual_items)} 条、每条一句话，只写看画面才知道的信息："
+            "人物外观与动作、场景、画面里的文字和图表、字幕没提到的关键画面。"
+        )
     req.append(
-        "【关键信息】视频里最值得记住的内容：核心观点、数据、提到的作品/产品/人名、"
+        f"【关键信息】最多 {plan.key_items} 条、每条一句话，视频里最值得记住的内容：核心观点、数据、提到的作品/产品/人名、"
         "有代表性的原话（标注时间点）、推荐或结论。"
     )
     if q:
@@ -492,6 +526,7 @@ class ClaudeCliBackend:
             frames_mode="paths" if frames_dir else "none",
             transcript_char_limit=settings.transcript_char_limit,
             style=settings.style,
+            plan=settings.length_plan,
         )
         result = await self.run(prompt, frames_dir, timeout=self.settings.timeout_for(len(frames) if frames_dir else 0))
         notes = [f"claude turns={result.num_turns}"]
@@ -603,6 +638,7 @@ class InternalBackend:
                     frames_mode="attached",
                     transcript_char_limit=settings.transcript_char_limit,
                     style=settings.style,
+                    plan=settings.length_plan,
                 )
                 content: list[dict[str, Any]] = [{"type": "text", "text": text_prompt}]
                 for t, b64 in encoded:
@@ -639,6 +675,7 @@ class InternalBackend:
             frames_mode="none",
             transcript_char_limit=settings.transcript_char_limit,
             style=settings.style,
+            plan=settings.length_plan,
         )
         text = await self._call(
             [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": text_prompt}],
@@ -674,6 +711,22 @@ class Understander:
         self.claude = claude
         self.internal = internal
 
+    def settings_for(self, meta: VideoMeta, report: Optional[WatchReport]) -> UnderstandingSettings:
+        """详细版：按这个视频的素材量算出目标字数，并据此收紧截断上限和输出 token 上限。"""
+        s = self.settings
+        if s.style != STYLE_DETAIL:
+            return s
+        material = measure(
+            report.transcript_segments if report else [],
+            len(report.frames) if report else 0,
+            meta.description,
+            transcript_char_limit=s.transcript_char_limit,
+        )
+        plan = plan_length(material, s.length, s.detail_level)
+        limit = summary_limit(plan, s.summary_max_chars)
+        tokens = min(int(s.max_tokens), max(1500, int(limit * 1.3) + 600))
+        return dataclasses.replace(s, length_plan=plan, summary_max_chars=limit, max_tokens=tokens)
+
     def order(self) -> list[Any]:
         mode = (self.settings.backend or "auto").strip().lower()
         if mode == "claude_cli":
@@ -689,9 +742,10 @@ class Understander:
         chain = self.order()
         if not chain:
             raise UnderstandingError("没有可用的理解后端", errors)
+        settings = self.settings_for(meta, report)
         for backend in chain:
             try:
-                result = await backend.understand(meta, report, question, self.settings)
+                result = await backend.understand(meta, report, question, settings)
             except BackendError as exc:
                 errors.append(f"{backend.name}: {exc}")
                 logger.warning("理解后端 %s 失败：%s", backend.name, exc)
@@ -704,5 +758,6 @@ class Understander:
                 continue
             if errors:
                 result.notes = [*(f"回落：{e}" for e in errors), *result.notes]
+            result.length_plan = settings.length_plan
             return result
         raise UnderstandingError("理解后端全部失败", errors)

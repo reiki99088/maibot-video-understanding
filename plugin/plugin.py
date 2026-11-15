@@ -26,6 +26,7 @@ from pydantic import field_validator
 
 from . import detail
 from .access import AccessPolicy, filter_tool_definitions, tool_def_name
+from .length_plan import LEVEL_LABELS, TARGET_HARD_MAX, LengthRatio
 from .jobs import SOURCE_KIND, BackgroundNotifier, JobManager, JobOutcome, QueueFullError, RateLimiter
 from .links import VideoRef, extract_from_message, extract_video_links, platform_label, resolve_all
 from .pipeline import PipelineSettings, VideoPipeline, cache_key, render_content
@@ -51,7 +52,7 @@ QUOTE_LOOKUP_TIMEOUT_SECONDS = 0.8
 QUOTE_RETRY_SECONDS = 120.0         # 查询超时/失败后多久再试
 QUOTE_CACHE_SIZE = 256
 _ALIAS_ID_RE = re.compile(r"^m[a-z2-7]{6}$")  # 宿主把超过 12 位的消息 id 显示成哈希别名，插件反查不了
-DETAIL_SUMMARY_MAX_CHARS = 6000
+DETAIL_SUMMARY_MAX_CHARS = 9000  # 详细版截断兜底的总上限；实际按目标字数收紧（目标 × 1.5）
 SEND_TEXT_TIMEOUT_MS = 30_000
 SEND_FORWARD_TIMEOUT_MS = 120_000
 RENDER_TIMEOUT_MS = 40_000
@@ -64,7 +65,7 @@ class PluginSection(PluginConfigBase):
     __ui_label__ = "插件"
     __ui_order__ = 0
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.1.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
+    config_version: str = Field(default="1.2.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
 
 
 class AccessSection(PluginConfigBase):
@@ -203,9 +204,31 @@ class CommandSection(PluginConfigBase):
         description="发出后把解读记进麦麦的上下文（不唤醒回复），之后群友聊到这个视频时麦麦知道内容",
         json_schema_extra={"label": "记进上下文"},
     )
-    detail_max_tokens: int = Field(
-        default=4096, ge=1024, le=16384, description="internal 后端写详细解读时的 max_tokens", json_schema_extra={"label": "详细版 max_tokens"}
+    detail_level: Literal["brief", "standard", "full"] = Field(
+        default="standard",
+        description="详细解读的篇幅档位：brief 简要 / standard 标准 / full 详尽；字数按视频素材量压缩，比例见「详细解读篇幅」。"
+        "指令里可临时换档：/watch 简 <链接>、/watch 详 <链接>",
+        json_schema_extra={"label": "篇幅档位"},
     )
+    detail_max_tokens: int = Field(
+        default=4096, ge=1024, le=16384, description="internal 后端写详细解读时的 max_tokens（篇幅短的档位会自动调低）", json_schema_extra={"label": "详细版 max_tokens"}
+    )
+
+
+class DetailLengthSection(PluginConfigBase):
+    """/watch 详细解读的篇幅：素材量（文字稿字数 + 不同画面数 × 50 + 简介）× 比例，再夹在下限和上限之间，且不超过素材量。"""
+
+    __ui_label__ = "详细解读篇幅"
+    __ui_order__ = 8
+    brief_ratio: float = Field(default=0.05, ge=0.01, le=1.0, description="简要：素材量 × 该比例", json_schema_extra={"label": "简要·比例"})
+    brief_min: int = Field(default=150, ge=100, le=TARGET_HARD_MAX, description="简要：最少写多少字", json_schema_extra={"label": "简要·下限"})
+    brief_max: int = Field(default=1200, ge=100, le=TARGET_HARD_MAX, description="简要：最多写多少字", json_schema_extra={"label": "简要·上限"})
+    standard_ratio: float = Field(default=0.2, ge=0.01, le=1.0, description="标准：素材量 × 该比例", json_schema_extra={"label": "标准·比例"})
+    standard_min: int = Field(default=300, ge=100, le=TARGET_HARD_MAX, description="标准：最少写多少字", json_schema_extra={"label": "标准·下限"})
+    standard_max: int = Field(default=4000, ge=100, le=TARGET_HARD_MAX, description="标准：最多写多少字", json_schema_extra={"label": "标准·上限"})
+    full_ratio: float = Field(default=0.4, ge=0.01, le=1.0, description="详尽：素材量 × 该比例", json_schema_extra={"label": "详尽·比例"})
+    full_min: int = Field(default=500, ge=100, le=TARGET_HARD_MAX, description="详尽：最少写多少字", json_schema_extra={"label": "详尽·下限"})
+    full_max: int = Field(default=6000, ge=100, le=TARGET_HARD_MAX, description="详尽：最多写多少字", json_schema_extra={"label": "详尽·上限"})
 
 
 class VideoUnderstandingConfig(PluginConfigBase):
@@ -217,6 +240,7 @@ class VideoUnderstandingConfig(PluginConfigBase):
     understanding: UnderstandingSection = Field(default_factory=UnderstandingSection)
     claude_cli: ClaudeCliSection = Field(default_factory=ClaudeCliSection)
     command: CommandSection = Field(default_factory=CommandSection)
+    detail_length: DetailLengthSection = Field(default_factory=DetailLengthSection)
 
 
 # ───────── 工具描述 ─────────
@@ -349,9 +373,17 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             return FrameDensity(f.detail_per_minute, f.detail_min, f.detail_max)
         return FrameDensity(f.brief_per_minute, f.brief_min, f.brief_max)
 
-    def _pipeline(self, style: str = STYLE_BRIEF) -> VideoPipeline:
+    def _detail_level(self, override: Optional[str] = None) -> str:
+        return override if override in LEVEL_LABELS else self.config.command.detail_level
+
+    def _length_ratio(self, level: str) -> LengthRatio:
+        d = self.config.detail_length
+        return LengthRatio(getattr(d, f"{level}_ratio"), getattr(d, f"{level}_min"), getattr(d, f"{level}_max"))
+
+    def _pipeline(self, style: str = STYLE_BRIEF, level: Optional[str] = None) -> VideoPipeline:
         c = self.config
         detailed = style == STYLE_DETAIL
+        level = self._detail_level(level)
         us = UnderstandingSettings(
             backend=c.understanding.backend,
             style=style,
@@ -365,6 +397,8 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
         )
         if detailed:
             us.summary_max_chars = DETAIL_SUMMARY_MAX_CHARS
+            us.detail_level = level
+            us.length = self._length_ratio(level)
         cs = ClaudeCliSettings(
             executable=c.claude_cli.executable,
             model=c.claude_cli.model,
@@ -382,6 +416,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
                 style=style,
                 thumbnails=c.command.thumbnails if detailed else 0,
                 frames=self._frame_density(style),
+                detail_level=level,
             ),
             runs_root=str(self._runs_root()),
             tools=lambda: self._tools,
@@ -578,7 +613,11 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
 
         # 缓存命中：同步返回，不计配额（/watch 留下的详细版也能用，渲染时会截短）
         if self._cache is not None:
-            cached = await self._cache.get(ref.key_str) or await self._cache.get(cache_key(ref.key_str, STYLE_DETAIL))
+            cached = await self._cache.get(ref.key_str)
+            for lv in ("standard", "full", "brief"):  # /watch 留下的详细版也能用
+                if cached:
+                    break
+                cached = await self._cache.get(cache_key(ref.key_str, STYLE_DETAIL, lv))
             if cached:
                 log.info("视频理解缓存命中 %s", ref.key_str)
                 return {"success": True, "content": render_content(cached, from_cache=True, question=question)}
@@ -681,6 +720,8 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
                 log.warning("/watch 未就绪：%s", "；".join(fatal))
                 await self._say(stream_id, "视频理解功能暂时不可用（本机工具缺失）。")
                 return
+            override, arg = detail.split_level(arg)
+            level = self._detail_level(override)
             url_text, question = detail.split_arg(arg)
             try:
                 ref, reasons = await self._locate(url_text, "", stream_id, message=message)
@@ -692,7 +733,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
                 await self._say(stream_id, f"没能确定要看哪个视频：{why}。\n发 /watch 帮助 查看用法。")
                 return
 
-            key = cache_key(ref.key_str, STYLE_DETAIL)
+            key = cache_key(ref.key_str, STYLE_DETAIL, level)
             if self._cache is not None:
                 cached = await self._cache.get(key)
                 if cached and (not question or question == cached.get("question")):
@@ -709,7 +750,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
                 if reason:
                     await self._say(stream_id, f"现在不能看新视频：{reason}。")
                     return
-                pipeline = self._pipeline(STYLE_DETAIL)
+                pipeline = self._pipeline(STYLE_DETAIL, level)
                 try:
                     job, _ = self._jobs.submit(key, lambda: pipeline.process(ref, question), label=key)
                 except QueueFullError as exc:
@@ -717,7 +758,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
                     return
                 self._limiter.record(stream_id)
                 ahead = max(0, self._jobs.active_count() - 1)
-                log.info("/watch 开始观看 %s（%s）", ref.key_str, platform_label(ref.platform))
+                log.info("/watch 开始观看 %s（%s，篇幅=%s）", ref.key_str, platform_label(ref.platform), level)
                 ack = f"收到，开始看{title}" + (f"（前面还有 {ahead} 个视频）" if ahead else "") + "，看完把详细解读发出来。"
             else:
                 ack = f"{title}正在看了，看完一起发出来。"

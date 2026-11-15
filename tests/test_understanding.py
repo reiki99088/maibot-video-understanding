@@ -266,7 +266,8 @@ class DetailStyle(unittest.TestCase):
         p, _ = U.build_prompt(META, make_report(Path("C:/f"), 3), question="猫叫什么", frames_mode="paths", style=U.STYLE_DETAIL)
         for h in ("【概述】", "【内容时间线】", "【画面细节】", "【关键信息】", "【关于提问】"):
             self.assertIn(h, p)
-        self.assertIn("1500～3500 字", p)
+        self.assertIn("目标约", p)
+        self.assertNotIn("1500～3500", p)
         self.assertIn("不要用 Markdown", p)
         self.assertIn("Read 工具", p)
         self.assertNotIn("不超过 1200 字", p)
@@ -274,7 +275,7 @@ class DetailStyle(unittest.TestCase):
 
     def test_detail_without_frames_or_question(self):
         p, _ = U.build_prompt(META, make_report(), frames_mode="none", style=U.STYLE_DETAIL)
-        self.assertNotIn("【画面细节】只有", p)
+        self.assertNotIn("【画面细节】最多", p)
         self.assertNotIn("【关于提问】", p)
         self.assertIn("未看画面", p)
 

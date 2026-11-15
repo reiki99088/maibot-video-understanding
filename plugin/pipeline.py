@@ -28,6 +28,7 @@ from .understanding import (
     encode_thumbnail,
     even_pick,
 )
+from .length_plan import DEFAULT_LEVEL, LEVELS
 from .watch_runner import (
     FrameDensity,
     FrameInfo,
@@ -67,11 +68,18 @@ class PipelineSettings:
     style: str = STYLE_BRIEF  # brief：给 planner；detail：/watch 指令的详细解读
     thumbnails: int = 0  # detail 时随记录保存几张缩略图（清理临时目录前编码）
     frames: FrameDensity = field(default_factory=FrameDensity)  # 按时长定抽帧上限（简版、详细版各一套）
+    detail_level: str = DEFAULT_LEVEL  # 详细版的篇幅档位（决定缓存键；目标字数由理解层按素材量算）
 
 
-def cache_key(ref_key: str, style: str = STYLE_BRIEF) -> str:
-    """简版与详细版分开缓存：详细版的键加 ``#detail`` 后缀。"""
-    return ref_key if style != STYLE_DETAIL else f"{ref_key}#detail"
+def cache_key(ref_key: str, style: str = STYLE_BRIEF, level: str = DEFAULT_LEVEL) -> str:
+    """简版与详细版分开缓存；详细版再按篇幅档位分开。
+
+    详尽档沿用原来的 ``#detail``（之前缓存的详细解读就是这个篇幅），其它档位是 ``#detail-<档位>``。
+    """
+    if style != STYLE_DETAIL:
+        return ref_key
+    level = level if level in LEVELS else DEFAULT_LEVEL
+    return f"{ref_key}#detail" if level == "full" else f"{ref_key}#detail-{level}"
 
 
 def pick_thumbnails(frames: list[FrameInfo], n: int) -> list[FrameInfo]:
@@ -224,11 +232,13 @@ class VideoPipeline:
                 summary = understood.summary
                 backend, saw, heard = understood.backend, understood.saw_frames, understood.used_transcript
                 truncated, cost, notes = understood.transcript_truncated, understood.cost_usd, understood.notes
+                plan = understood.length_plan
             else:  # 超长且无现成字幕：只用简介，不调模型
                 desc = meta.description.strip()
                 summary = ("视频简介（节选）：\n" + desc[:800]) if desc else "没有简介，也没有现成字幕。"
                 summary += "\n（视频太长，没有下载观看。）"
                 backend, saw, heard, truncated, cost, notes = "none", False, False, False, None, []
+                plan = None
 
             record = {
                 "platform": ref.platform,
@@ -254,20 +264,26 @@ class VideoPipeline:
                 "elapsed_s": round(time.monotonic() - started, 1),
                 "created_at": time.time(),
             }
+            if self.settings.style == STYLE_DETAIL:
+                record["detail_level"] = self.settings.detail_level
+                if plan is not None:
+                    record["material_chars"] = plan.material.total
+                    record["target_chars"] = plan.target
             if self.settings.style == STYLE_DETAIL and main.has_frames and self.settings.thumbnails > 0:
                 record["thumbs"] = await asyncio.to_thread(self._encode_thumbs, main.frames)
             if self.cache is not None:
                 try:
-                    await self.cache.put(cache_key(ref.key_str, self.settings.style), record)
+                    await self.cache.put(cache_key(ref.key_str, self.settings.style, self.settings.detail_level), record)
                 except OSError as exc:
                     logger.warning("写缓存失败：%s", exc)
             logger.info(
-                "视频理解完成 %s tier=%s evidence=%s 帧=%d/%d backend=%s 用时=%.0fs%s",
+                "视频理解完成 %s tier=%s evidence=%s 帧=%d/%d%s backend=%s 用时=%.0fs%s",
                 ref.key_str,
                 tier,
                 main.evidence,
                 len(main.frames),
                 budget,
+                (f" 篇幅={plan.level} 素材={plan.material.total}字 目标={plan.target}字 实际={len(summary)}字" if plan else ""),
                 backend,
                 record["elapsed_s"],
                 ("；" + "；".join(notes)) if notes else "",

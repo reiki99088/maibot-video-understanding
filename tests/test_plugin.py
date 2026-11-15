@@ -75,8 +75,9 @@ class PipelineFactory:
     def __init__(self, **kw):
         self.kw, self.made = kw, []
 
-    def __call__(self, style="brief"):
+    def __call__(self, style="brief", level=None):
         fp = FakePipeline(style=style, **self.kw)
+        fp.level = level
         self.made.append(fp)
         return fp
 
@@ -87,7 +88,7 @@ def make_plugin(
     p = M.create_plugin()
     p.set_plugin_config(
         {
-            "plugin": {"enabled": True, "config_version": "1.1.0"},
+            "plugin": {"enabled": True, "config_version": "1.2.0"},
             "access": {"allowed_groups": list(groups), "allow_private": False},
             "watch": {"watch_script": str(FAKE_WATCH), "cookies_file": ""},
             "limits": {"sync_wait_seconds": sync_wait, "per_stream_cooldown_seconds": cooldown, "daily_quota": quota},
@@ -155,7 +156,13 @@ class LoadAndManifest(unittest.TestCase):
         self.assertEqual(cfg.claude_cli.model, "haiku")
         self.assertEqual(cfg.limits.sync_wait_seconds, 45)
         self.assertEqual((cfg.command.enabled, cfg.command.output, cfg.command.thumbnails), (True, "forward", 6))
-        self.assertEqual(cfg.plugin.config_version, "1.1.0")
+        self.assertEqual(cfg.plugin.config_version, "1.2.0")
+        self.assertEqual(cfg.command.detail_level, "standard")
+        d = cfg.detail_length
+        self.assertEqual(
+            [(d.brief_ratio, d.brief_min, d.brief_max), (d.standard_ratio, d.standard_min, d.standard_max), (d.full_ratio, d.full_min, d.full_max)],
+            [(0.05, 150, 1200), (0.2, 300, 4000), (0.4, 500, 6000)],
+        )
         f = cfg.frames
         self.assertEqual((f.brief_per_minute, f.brief_min, f.brief_max), (3.0, 8, 20))
         self.assertEqual((f.detail_per_minute, f.detail_min, f.detail_max), (5.0, 12, 40))
@@ -402,7 +409,7 @@ class CommandTests(unittest.TestCase):
         async def body(p, ctx):
             p._pipeline = PipelineFactory()
             rec = {"platform": "bilibili", "title": "缓存标题", "canonical_url": BV + "/", "tier": "full", "summary": "【概述】\n缓存的详细解读", "question": ""}
-            await p._cache.put(BV_KEY + "#detail", rec)
+            await p._cache.put(BV_KEY + "#detail-standard", rec)
             await p.watch_command(text=f"/watch {BV}", stream_id="s1", group_id="123")
             await self.settle(p)
             self.assertEqual(p._pipeline.made, [])
@@ -418,8 +425,29 @@ class CommandTests(unittest.TestCase):
             await p.watch_command(text=f"/watch {BV} 新问题", stream_id="s1", group_id="123")
             await self.settle(p)
             self.assertEqual(len(p._pipeline.made), 1)
+            self.assertEqual(p._pipeline.made[0].level, "standard")
 
         self._with_plugin(body)
+
+    def test_level_override(self):
+        async def body(p, ctx):
+            p._pipeline = PipelineFactory()
+            old = {"platform": "bilibili", "title": "旧的详细版", "canonical_url": BV + "/", "tier": "full", "summary": "【概述】\n旧的长解读", "question": ""}
+            await p._cache.put(BV_KEY + "#detail", old)  # 之前的详细版 = 详尽档
+            await p.watch_command(text=f"/watch 详 {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertEqual(p._pipeline.made, [])  # 详尽档命中旧缓存
+            await p.watch_command(text=f"/watch 简 {BV}", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertEqual([(m.style, m.level) for m in p._pipeline.made], [("detail", "brief")])
+            self.assertEqual(p._pipeline.made[0].calls[0], (BV_KEY, ""))  # 档位词不算提问
+            # 「简单说说」不是档位词：整句当提问，按配置的档位
+            await p.watch_command(text=f"/watch {BV} 简单说说", stream_id="s1", group_id="123")
+            await self.settle(p)
+            self.assertEqual(p._pipeline.made[-1].level, "full")
+            self.assertEqual(p._pipeline.made[-1].calls[0], (BV_KEY, "简单说说"))
+
+        self._with_plugin(body, command={"detail_level": "full", "remember_in_context": False})
 
     def test_failure_message(self):
         async def body(p, ctx):
