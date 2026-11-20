@@ -2,7 +2,9 @@
 
 素材量 = 文字稿字数（只算纳入提示词的部分）+ 不同画面数 × 每个画面折算的字数 + 简介（封顶）。
 目标字数 = 素材量 × 档位比例，再夹在档位的上下限之间，且不超过素材量本身（不注水）。
-各节条数（时间线、画面细节、关键信息）按目标字数折算。纯函数，不依赖 maibot_sdk。
+长视频另有按时长的下限：素材少、比例低时（如简要档 5%）不至于把 20 分钟的视频压成几百字。
+各节条数（时间线、画面细节、关键信息）按目标字数折算；时间线段数还要满足按时长的下限
+（简要档每 4 分钟至少一段），保证能从开头讲到结尾。纯函数，不依赖 maibot_sdk。
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ __all__ = [
     "measure",
     "plan_length",
     "summary_limit",
+    "CHARS_PER_MINUTE_FLOOR",
+    "MINUTES_PER_ENTRY",
 ]
 
 LEVELS = ("brief", "standard", "full")
@@ -36,6 +40,11 @@ MIN_TARGET = 100
 
 TIMELINE_SHARE = 0.5  # 时间线大约占全文一半
 CHARS_PER_TIMELINE_ENTRY = 100
+TIMELINE_MAX_ENTRIES = 30
+
+# 按时长的下限（时长未知时不生效）：每分钟视频至少写多少字、每隔多少分钟至少一段时间线
+CHARS_PER_MINUTE_FLOOR = {"brief": 40, "standard": 60, "full": 90}
+MINUTES_PER_ENTRY = {"brief": 4.0, "standard": 2.5, "full": 1.5}
 
 
 @dataclass
@@ -66,6 +75,8 @@ class LengthPlan:
     timeline_entries: int
     visual_items: int
     key_items: int
+    duration_s: Optional[float] = None
+    min_timeline_entries: int = 0  # 按时长要求的最少段数（时长未知时为 0）
 
     @property
     def overview_chars(self) -> int:
@@ -105,18 +116,37 @@ def _clamp(n: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, n))
 
 
-def plan_length(material: Material, ratio: LengthRatio, level: str = DEFAULT_LEVEL) -> LengthPlan:
+def plan_length(
+    material: Material, ratio: LengthRatio, level: str = DEFAULT_LEVEL, duration_s: Optional[float] = None
+) -> LengthPlan:
+    level = level if level in LEVELS else DEFAULT_LEVEL
     hi = _clamp(int(ratio.max_chars), MIN_TARGET, TARGET_HARD_MAX)
     lo = _clamp(int(ratio.min_chars), MIN_TARGET, hi)
+    minutes = float(duration_s) / 60.0 if duration_s and duration_s > 0 else 0.0
+    if minutes:  # 按时长的下限：不超过档位上限
+        lo = max(lo, min(hi, int(math.ceil(minutes * CHARS_PER_MINUTE_FLOOR[level]))))
     total = material.total
     n = int(math.floor(total * max(0.0, float(ratio.ratio)) + 0.5))
     target = _clamp(n, lo, hi)
     if total > 0:  # 素材本身就很少时不注水：不超过素材量（但至少 MIN_TARGET）
         target = min(target, max(MIN_TARGET, total))
-    timeline = _clamp(round(target * TIMELINE_SHARE / CHARS_PER_TIMELINE_ENTRY), 2, 30)
+    by_chars = round(target * TIMELINE_SHARE / CHARS_PER_TIMELINE_ENTRY)
+    by_time = int(math.ceil(minutes / MINUTES_PER_ENTRY[level])) if minutes else 0
+    # 每段至少要能写 50 字左右，素材极少时按时长的段数也不能把篇幅切得太碎
+    by_time = min(by_time, max(2, int(target * TIMELINE_SHARE // 50)))
+    timeline = _clamp(max(by_chars, by_time), 2, TIMELINE_MAX_ENTRIES)
     visual = _clamp(round(target / 500) + 1, 2, 10) if material.frames else 0
     keys = _clamp(round(target / 400) + 2, 3, 12)
-    return LengthPlan(level if level in LEVELS else DEFAULT_LEVEL, material, target, timeline, visual, keys)
+    return LengthPlan(
+        level,
+        material,
+        target,
+        timeline,
+        visual,
+        keys,
+        duration_s=float(duration_s) if minutes else None,
+        min_timeline_entries=min(timeline, by_time),
+    )
 
 
 def summary_limit(plan: Optional[LengthPlan], fallback: int) -> int:

@@ -133,6 +133,58 @@ class Prompting(unittest.TestCase):
         self.assertEqual(u.length_plan.target, 100)
 
 
+class DurationFloor(unittest.TestCase):
+    """长视频按时长兜底：简要档 5% 不至于把 20 分钟的视频压成几百字、两段时间线（2026-11-20 群里的实例）。"""
+
+    CASE = LP.Material(6253, 40, 0)  # 19:30 的口播：文字稿约 6250 字 + 40 帧 → 素材 8253
+
+    def test_regression_19min_talk(self):
+        old = LP.plan_length(self.CASE, DEFAULTS["brief"], "brief")  # 不传时长：与原来一致
+        self.assertEqual((old.target, old.timeline_entries, old.min_timeline_entries), (413, 2, 0))
+        p = LP.plan_length(self.CASE, DEFAULTS["brief"], "brief", duration_s=1170)
+        self.assertEqual(p.target, 780)  # 19.5 分钟 × 每分钟 40 字
+        self.assertEqual((p.timeline_entries, p.min_timeline_entries), (5, 5))  # 每 4 分钟至少一段
+        self.assertEqual(p.duration_s, 1170.0)
+
+    def test_other_levels_and_bounds(self):
+        std = LP.plan_length(self.CASE, DEFAULTS["standard"], "standard", duration_s=1170)
+        self.assertEqual((std.target, std.timeline_entries, std.min_timeline_entries), (1651, 8, 8))  # 比例已够，不变
+        full = LP.plan_length(self.CASE, DEFAULTS["full"], "full", duration_s=1170)
+        self.assertEqual((full.target, full.timeline_entries, full.min_timeline_entries), (3301, 17, 13))
+        # 时长下限不超过档位上限：60 分钟 × 40 = 2400 > 1200
+        self.assertEqual(LP.plan_length(LP.Material(30000, 0, 0), DEFAULTS["brief"], "brief", duration_s=3600).target, 1200)
+        # 不注水：素材只有 130 字时，30 分钟也只写 130 字、2 段
+        tiny = LP.plan_length(LP.Material(80, 1, 0), DEFAULTS["brief"], "brief", duration_s=1800)
+        self.assertEqual((tiny.target, tiny.timeline_entries), (130, 2))
+        # 短视频不受影响
+        short = LP.plan_length(LP.Material(200, 10, 0), DEFAULTS["brief"], "brief", duration_s=60)
+        self.assertEqual((short.target, short.timeline_entries), (150, 2))
+        # 无对白动画 10:35：只有 40 帧（素材 2000）→ 至少 424 字、3 段
+        anim = LP.plan_length(LP.Material(0, 40, 0), DEFAULTS["brief"], "brief", duration_s=635)
+        self.assertEqual((anim.target, anim.timeline_entries), (424, 3))
+        # 时长未知 / 0：不生效
+        self.assertEqual(LP.plan_length(self.CASE, DEFAULTS["brief"], "brief", duration_s=0).target, 413)
+        self.assertEqual(LP.plan_length(LP.Material(10**6, 0, 0), DEFAULTS["full"], "full", duration_s=7200).timeline_entries, 30)
+
+    def test_prompt_requires_full_coverage(self):
+        rep = W.WatchReport(title="长视频", duration_s=1170.0)
+        rep.transcript_via = "whisper"
+        rep.transcript_segments = [(i * 10, "字" * 53) for i in range(118)]
+        meta = U.VideoMeta(platform="bilibili", canonical_url=META.canonical_url, title="长视频", duration_s=1170.0)
+        s = U.UnderstandingSettings(style=U.STYLE_DETAIL, detail_level="brief", length=DEFAULTS["brief"])
+        got = U.Understander(s).settings_for(meta, rep)
+        self.assertEqual((got.length_plan.target, got.length_plan.timeline_entries), (780, 5))
+        p, _ = U.build_prompt(meta, rep, frames_mode="none", style=U.STYLE_DETAIL, plan=got.length_plan)
+        self.assertIn("时间线必须覆盖整个视频，从开头一直讲到结尾附近", p)
+        self.assertIn("不能只写前半段", p)
+        self.assertIn("这个视频时长 19:30，至少写 5 段，大约每 4 分钟一段", p)
+        # 时长未知：只有通用的覆盖要求
+        plan = LP.plan_length(LP.Material(5000, 0, 0), DEFAULTS["standard"], "standard")
+        p, _ = U.build_prompt(META, rep, frames_mode="none", style=U.STYLE_DETAIL, plan=plan)
+        self.assertIn("不能只写前半段。", p)
+        self.assertNotIn("至少写", p)
+
+
 class LevelWords(unittest.TestCase):
     def test_split_level(self):
         self.assertEqual(D.split_level("简 https://b23.tv/x 讲了啥"), ("brief", "https://b23.tv/x 讲了啥"))

@@ -199,7 +199,7 @@ def build_prompt(
                 meta.description,
                 transcript_char_limit=transcript_char_limit,
             )
-            plan = plan_length(material, LengthRatio())
+            plan = plan_length(material, LengthRatio(), duration_s=meta.duration_s)
         req = _detail_requirements(has_frames, bool(transcript), q, plan)
     else:
         req = _brief_requirements(has_frames, bool(transcript), q)
@@ -268,6 +268,18 @@ def _material_text(plan: LengthPlan) -> str:
     return "、".join(parts) or "很少"
 
 
+def _coverage_rule(plan: LengthPlan) -> str:
+    """时间线必须覆盖全片：篇幅紧时模型容易把段数都花在开头。"""
+    rule = "  时间线必须覆盖整个视频，从开头一直讲到结尾附近，各段的时间点大致均匀分布在全片；篇幅紧时每段写得更概括，但不能只写前半段"
+    if plan.duration_s:
+        rule += f"（这个视频时长 {_clock(plan.duration_s)}"
+        if plan.min_timeline_entries >= 2:
+            gap = max(1, int(round(plan.duration_s / 60.0 / plan.min_timeline_entries)))
+            rule += f"，至少写 {plan.min_timeline_entries} 段，大约每 {gap} 分钟一段"
+        rule += "）"
+    return rule + "。"
+
+
 def _detail_requirements(has_frames: bool, has_transcript: bool, q: str, plan: LengthPlan) -> list[str]:
     """详细解读：直接发到群里给没看过视频的人读，按固定小标题分段，便于拆成合并转发的各节。
 
@@ -286,6 +298,7 @@ def _detail_requirements(has_frames: bool, has_transcript: bool, q: str, plan: L
         f"【概述】约 {plan.overview_chars} 字，说清这是什么视频、主要讲了什么、最后的结论或结果。",
         f"【内容时间线】按时间顺序分段讲述，最多 {plan.timeline_entries} 段、每段约 {plan.entry_chars} 字，相近的内容合并成一段；每段以 [MM:SS] 开头，"
         "写清这一段发生了什么、说了什么；要具体到观点、步骤、数字和名字，不要只写「介绍了某某」。",
+        _coverage_rule(plan),
     ]
     if has_frames:
         req.append(
@@ -722,7 +735,7 @@ class Understander:
             meta.description,
             transcript_char_limit=s.transcript_char_limit,
         )
-        plan = plan_length(material, s.length, s.detail_level)
+        plan = plan_length(material, s.length, s.detail_level, duration_s=meta.duration_s)
         limit = summary_limit(plan, s.summary_max_chars)
         tokens = min(int(s.max_tokens), max(1500, int(limit * 1.3) + 600))
         return dataclasses.replace(s, length_plan=plan, summary_max_chars=limit, max_tokens=tokens)
