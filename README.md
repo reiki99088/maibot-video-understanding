@@ -35,3 +35,7 @@ MaiBot（麦麦，1.3.16 / SDK 2.17.0）的视频理解插件：看懂群里分�
 ```
 
 注意：不要在 MaiBot 的 `plugins/` 目录里开发或跑测试，那里任何 `.py` / `_manifest.json` 变动都会让全部插件重启。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。插件调用的 watch skill 来自 [bradautomates/claude-video](https://github.com/bradautomates/claude-video)（MIT），不随本分支分发；打好补丁的整套 watch 技能包在 `skill` 分支。
