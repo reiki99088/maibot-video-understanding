@@ -1,0 +1,322 @@
+diff --git a/SKILL.md b/SKILL.md
+index 5affb5f..e590d76 100644
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -67,7 +67,8 @@ Then ask: **For videos without captions, how should watch transcribe?** Present:
+ 1. `whisperx` (recommended): local transcription, no API key; audio stays on the machine. One-time download of about 1.5 GB. Requires 3 GB free disk, 8 GB RAM, and a compatible 64-bit CPU. Apple Silicon macOS is verified; Linux/Windows recipes and Intel macOS are untested.
+ 2. `groq`: fast cloud transcription, needs a Groq key.
+ 3. `openai`: cloud transcription, needs an OpenAI key.
+-4. `none`: captions only; no speech fallback.
++4. `siliconflow`: 硅基流动 SenseVoice cloud transcription (free model, strong Chinese, reachable from mainland China), needs `SILICONFLOW_API_KEY`. Transcript timestamps are per ~30 s chunk (cut at pauses), not per sentence.
++5. `none`: captions only; no speech fallback.
+ 
+ Use an existing explicit backend choice without asking again. Do not treat silence as permission to install local models or upload audio; the no-key/no-install path remains available.
+ 
+@@ -75,7 +76,7 @@ Complete the selected setup using the user's detail value:
+ 
+ ```bash
+ python3 "${SKILL_DIR}/scripts/setup.py" --backend whisperx --detail balanced
+-# Or: --backend groq / openai / none
++# Or: --backend groq / openai / siliconflow / none
+ ```
+ 
+ For WhisperX, relay progress while the installer provisions uv, Python 3.12, pinned dependencies, and both model caches. `setup.py --install-whisperx` reruns this managed installer if needed. It writes the backend, executable, model, and completion marker only after warm-up succeeds. A failed local installation never selects a cloud backend automatically.
+@@ -114,7 +115,7 @@ python3 "${SKILL_DIR}/scripts/watch.py" "<URL-or-local-path>" --question "<the u
+ | `--resolution W` | Frame width, default 512; raise to 1024 for text when needed |
+ | `--fps F` | Positive uniform rate override, at most 2 fps and reduced to fit the remaining cap |
+ | `--no-dedup` | Preserve near-identical selected frames |
+-| `--whisper groq|openai|whisperx` | Select this run's fallback; captions still come first |
++| `--whisper groq|openai|siliconflow|whisperx` | Select this run's fallback; captions still come first |
+ | `--no-whisper` | Disable every speech fallback, including local; conflicts with `--whisper` |
+ | `--sub-lang CODE` | Select one exact caption language; default `auto` prefers original-language evidence |
+ | `--cookies FILE` | Explicit cookie jar; yt-dlp may update it |
+@@ -143,7 +144,7 @@ For a presenter saying “look here,” “notice this,” or similar:
+ 
+ Full-track caption availability is checked before focus filtering. A silent focus interval does not trigger another transcription request. Reports distinguish no speech, disabled fallback, failed modalities, and missing cloud-chunk intervals.
+ 
+-`WATCH_WHISPER_BACKEND=auto|groq|openai|whisperx|none` chooses the saved fallback. In `auto`, each provider looks up its key in environment → user config → cwd `.env`, preferring Groq before checking OpenAI. Explicit provider choices never borrow another provider's key.
++`WATCH_WHISPER_BACKEND=auto|groq|openai|siliconflow|whisperx|none` chooses the saved fallback. In `auto`, each provider looks up its key in environment → user config → cwd `.env`, preferring Groq, then OpenAI, then SiliconFlow. With `siliconflow`, transcript times mark the start of each ~30 s chunk (`WATCH_SILICONFLOW_CHUNK_SECONDS`), so cite them as approximate; model via `WATCH_SILICONFLOW_MODEL` (default `FunAudioLLM/SenseVoiceSmall`). Explicit provider choices never borrow another provider's key.
+ 
+ WhisperX defaults: `WATCH_WHISPERX_MODEL=small`, `WATCH_WHISPERX_DEVICE=cpu`, `WATCH_WHISPERX_COMPUTE_TYPE=int8`, `WATCH_WHISPERX_BATCH_SIZE=8`. No alignment or diarization is run. `WATCH_WHISPERX_LANGUAGE=es` (for example) gives a spoken-language hint; never infer it from `--sub-lang`, which may request a translation. Without a hint, auto-detection is used but reported as unverified because WhisperX 3.8.6 mislabels its JSON language when alignment is disabled.
+ 
+diff --git a/config.py b/config.py
+index 988cebe..055984e 100644
+--- a/config.py
++++ b/config.py
+@@ -12,7 +12,8 @@ CONFIG_DIR = Path.home() / '.config' / 'watch'
+ CONFIG_FILE = CONFIG_DIR / '.env'
+ DEFAULT_DETAIL = 'balanced'
+ DETAILS = {'transcript', 'efficient', 'balanced', 'token-burner'}
+-BACKENDS = {'auto', 'groq', 'openai', 'whisperx', 'none'}
++BACKENDS = {'auto', 'groq', 'openai', 'siliconflow', 'whisperx', 'none'}
++API_BACKENDS = ('groq', 'openai', 'siliconflow')
+ ENGINES = {'auto', 'gemini', 'local'}
+ DEFAULT_GEMINI_MODEL = 'gemini-3.7-flash'
+ 
+@@ -94,7 +95,8 @@ def write_settings(values: dict[str, str], path: Path | None = None) -> None:
+ 
+ 
+ def load_api_key(preferred: str | None = None) -> tuple[str | None, str | None]:
+-    candidates = [('groq', 'GROQ_API_KEY'), ('openai', 'OPENAI_API_KEY')]
++    candidates = [('groq', 'GROQ_API_KEY'), ('openai', 'OPENAI_API_KEY'),
++                  ('siliconflow', 'SILICONFLOW_API_KEY')]
+     for backend, name in candidates:
+         if preferred is not None and backend != preferred:
+             continue
+@@ -136,7 +138,7 @@ def get_config(*, backend_override: str | None = None) -> dict:
+     detail = setting('WATCH_DETAIL', DEFAULT_DETAIL)
+     backend = backend_override if backend_override is not None else setting('WATCH_WHISPER_BACKEND', 'auto')
+     if backend not in BACKENDS:
+-        raise ConfigError('WATCH_WHISPER_BACKEND must be auto, groq, openai, whisperx, or none.')
++        raise ConfigError('WATCH_WHISPER_BACKEND must be auto, groq, openai, siliconflow, whisperx, or none.')
+     engine = setting('WATCH_ENGINE', 'auto')
+     if engine not in ENGINES:
+         raise ConfigError('WATCH_ENGINE must be auto, gemini, or local.')
+@@ -157,6 +159,10 @@ def get_config(*, backend_override: str | None = None) -> dict:
+         'whisperx_batch_size': setting('WATCH_WHISPERX_BATCH_SIZE', '8'),
+         'whisperx_language': setting('WATCH_WHISPERX_LANGUAGE'),
+         'whisperx_timeout': setting('WATCH_WHISPERX_TIMEOUT'),
++        'siliconflow_model': setting('WATCH_SILICONFLOW_MODEL', 'FunAudioLLM/SenseVoiceSmall')
++                             or 'FunAudioLLM/SenseVoiceSmall',
++        'siliconflow_chunk_seconds': positive_number(setting('WATCH_SILICONFLOW_CHUNK_SECONDS', '30'),
++                                                     'WATCH_SILICONFLOW_CHUNK_SECONDS'),
+     }
+ 
+ 
+diff --git a/setup.py b/setup.py
+index 8170e02..e9145c9 100644
+--- a/setup.py
++++ b/setup.py
+@@ -20,7 +20,9 @@ REQUIRED_BINARIES = ['ffmpeg', 'ffprobe', 'yt-dlp']
+ WHISPERX_VERSION = '3.8.6'
+ _PERM_WARNED: set[str] = set()
+ ENV_TEMPLATE = '''# /watch configuration. No shell interpolation; last assignment wins.
+-# Native captions always come first. Optional fallback: auto|whisperx|groq|openai|none.
++# Native captions always come first. Optional fallback: auto|whisperx|groq|openai|siliconflow|none.
++# siliconflow = 硅基流动 SenseVoice (free); timestamps are per ~30s chunk.
++# Optional: WATCH_SILICONFLOW_MODEL, WATCH_SILICONFLOW_CHUNK_SECONDS.
+ # auto preserves the Groq-then-OpenAI preference for existing installations.
+ # The first-run skill wizard sets WATCH_DETAIL and WATCH_WHISPER_BACKEND.
+ # WATCH_ENGINE=auto|gemini|local. auto uses Gemini when GEMINI_API_KEY is set.
+@@ -28,6 +30,7 @@ ENV_TEMPLATE = '''# /watch configuration. No shell interpolation; last assignmen
+ GEMINI_API_KEY=
+ GROQ_API_KEY=
+ OPENAI_API_KEY=
++SILICONFLOW_API_KEY=
+ '''
+ 
+ 
+@@ -155,7 +158,7 @@ def _status(detailed=False):
+     chosen = cfg['whisper_backend']
+     backend = detected if chosen == 'auto' else chosen
+     local_ready = _whisperx_status(cfg, detailed)
+-    backend_ready = local_ready if chosen == 'whisperx' else (bool(load_api_key(backend)[1]) if backend in ('groq', 'openai') else chosen == 'none')
++    backend_ready = local_ready if chosen == 'whisperx' else (bool(load_api_key(backend)[1]) if backend in ('groq', 'openai', 'siliconflow') else chosen == 'none')
+     blocked = bool(missing) and binaries_required
+     result = {'status': 'needs_install' if blocked else 'ready', 'can_proceed': not blocked,
+               'engine': engine, 'configured_engine': cfg['engine'], 'gemini_key_present': gemini_key,
+@@ -228,7 +231,7 @@ def cmd_install(backend=None, detail=None, engine=None):
+         return install_whisperx()
+     if backend:
+         write_settings({'WATCH_WHISPER_BACKEND': backend}, CONFIG_FILE)
+-        if backend in ('groq', 'openai') and not load_api_key(backend)[1]:
++        if backend in ('groq', 'openai', 'siliconflow') and not load_api_key(backend)[1]:
+             print(f'[setup] Base watch is ready. Add {backend.upper()}_API_KEY privately to {CONFIG_FILE}, then rerun --backend {backend}.', file=sys.stderr)
+             return 3
+         _write_setup_complete()
+@@ -318,7 +321,7 @@ def main():
+     mode.add_argument('--check', action='store_true')
+     mode.add_argument('--json', action='store_true')
+     mode.add_argument('--install-whisperx', action='store_true')
+-    parser.add_argument('--backend', choices=['auto', 'whisperx', 'groq', 'openai', 'none'])
++    parser.add_argument('--backend', choices=['auto', 'whisperx', 'groq', 'openai', 'siliconflow', 'none'])
+     parser.add_argument('--detail', choices=sorted(DETAILS))
+     parser.add_argument('--engine', choices=sorted(ENGINES))
+     args = parser.parse_args()
+diff --git a/watch.py b/watch.py
+index b5b322a..9e5350a 100644
+--- a/watch.py
++++ b/watch.py
+@@ -125,7 +125,7 @@ def main() -> int:
+     )
+     ap.add_argument(
+         "--whisper",
+-        choices=["groq", "openai", "whisperx"],
++        choices=["groq", "openai", "siliconflow", "whisperx"],
+         default=None,
+         help="Select the fallback backend for this run; native captions still come first.",
+     )
+diff --git a/whisper.py b/whisper.py
+index 391e253..899601f 100644
+--- a/whisper.py
++++ b/whisper.py
+@@ -14,6 +14,7 @@ import io
+ import json
+ import math
+ import mimetypes
++import re
+ import shutil
+ import ssl
+ import sys
+@@ -34,6 +35,16 @@ GROQ_MODEL = "whisper-large-v3"
+ OPENAI_ENDPOINT = "https://api.openai.com/v1/audio/transcriptions"
+ OPENAI_MODEL = "whisper-1"
+ 
++# SiliconFlow (硅基流动) — OpenAI-compatible endpoint, but SenseVoice returns only
++# {"text": ...} with no segment timestamps. We therefore split audio at silences
++# into ~WATCH_SILICONFLOW_CHUNK_SECONDS pieces and timestamp each piece by its
++# offset, so transcript times are accurate to the chunk, not the sentence.
++SILICONFLOW_ENDPOINT = "https://api.siliconflow.cn/v1/audio/transcriptions"
++SILICONFLOW_DEFAULT_MODEL = "FunAudioLLM/SenseVoiceSmall"
++_SENSEVOICE_TAG = re.compile(r"<\|[^|>]*\|>")
++_SENSEVOICE_EVENT_EMOJI = re.compile("[\U0001F3BC\U0001F44F\U0001F600\U0001F60A\U0001F614\U0001F621"
++                                     "\U0001F630\U0001F62D\U0001F62E\U0001F637\U0001F922\U0001F927]")
++
+ # Both Groq's free tier and OpenAI whisper-1 cap uploads at 25 MB. We target a
+ # margin under that so multipart framing overhead never pushes a chunk over.
+ MAX_UPLOAD_BYTES = 24_000_000
+@@ -138,6 +149,75 @@ def split_audio(
+     return chunks
+ 
+ 
++def detect_silences(audio_path: Path, noise_db: int = -35, min_silence: float = 0.3) -> list[float]:
++    """Return the midpoints (seconds) of silent stretches found by ffmpeg silencedetect."""
++    cmd = [
++        "ffmpeg", "-hide_banner", "-nostats",
++        "-i", str(audio_path.resolve()),
++        "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}",
++        "-f", "null", "-",
++    ]
++    result = run_text(cmd)
++    starts = [float(m) for m in re.findall(r"silence_start:\s*(-?[\d.]+)", result.stderr or "")]
++    ends = [float(m) for m in re.findall(r"silence_end:\s*([\d.]+)", result.stderr or "")]
++    return [max(0.0, (s + e) / 2) for s, e in zip(starts, ends)]
++
++
++def plan_speech_chunks(total_seconds: float, silences: list[float], target: float) -> list[tuple[float, float]]:
++    """Cut roughly every `target` seconds, preferring a silence midpoint near the target.
++
++    Cutting inside pauses avoids splitting words across chunks. Falls back to a hard
++    cut at `target` when no silence lies within [0.6*target, 1.5*target].
++    """
++    if total_seconds <= 0:
++        return [(0.0, total_seconds)]
++    plan: list[tuple[float, float]] = []
++    start = 0.0
++    while total_seconds - start > target * 1.5:
++        lo, hi, ideal = start + target * 0.6, start + target * 1.5, start + target
++        candidates = [s for s in silences if lo <= s <= hi]
++        cut = min(candidates, key=lambda s: abs(s - ideal)) if candidates else ideal
++        plan.append((round(start, 3), round(cut - start, 3)))
++        start = cut
++    plan.append((round(start, 3), round(total_seconds - start, 3)))
++    return plan
++
++
++def clean_sensevoice_text(text: str) -> str:
++    """Drop SenseVoice language/emotion/event tags and event emoji."""
++    text = _SENSEVOICE_TAG.sub("", text)
++    text = _SENSEVOICE_EVENT_EMOJI.sub("", text)
++    return re.sub(r"\s+", " ", text).strip()
++
++
++def _siliconflow_chunk(api_key: str, model: str, path: Path, duration: float) -> list[dict]:
++    response = _post_whisper(SILICONFLOW_ENDPOINT, api_key, model, path, verbose=False)
++    if not isinstance(response, dict) or not isinstance(response.get("text"), str):
++        raise SystemExit("SiliconFlow returned an unexpected response (no text field).")
++    text = clean_sensevoice_text(response["text"])
++    if not text:
++        return []
++    return [{"start": 0.0, "end": round(max(duration, 0.0), 2), "text": text}]
++
++
++def _transcribe_siliconflow(audio_path: Path, work_dir: Path, api_key: str) -> list[dict]:
++    from config import get_config
++    cfg = get_config()
++    model = cfg.get("siliconflow_model") or SILICONFLOW_DEFAULT_MODEL
++    target = float(cfg.get("siliconflow_chunk_seconds") or 30)
++    duration = audio_duration(audio_path)
++    plan = plan_speech_chunks(duration, detect_silences(audio_path), target)
++    print(
++        f"[watch] audio: {duration:.0f}s — {len(plan)} chunk(s) of ~{target:.0f}s → SiliconFlow ({model})…",
++        file=sys.stderr,
++    )
++    chunks = split_audio(audio_path, work_dir / "chunks", plan)
++    durations = {str(path): dur for (path, _), (_, dur) in zip(chunks, plan)}
++    return transcribe_chunks(
++        chunks, lambda path: _siliconflow_chunk(api_key, model, path, durations[str(path)])
++    )
++
++
+ def _build_multipart(fields: dict[str, str], file_path: Path) -> tuple[bytes, str]:
+     """Assemble a multipart/form-data body the Whisper APIs accept.
+ 
+@@ -174,14 +254,13 @@ MAX_429_RETRIES = 2
+ RETRY_BASE_DELAY = 2.0
+ 
+ 
+-def _post_whisper(endpoint: str, api_key: str, model: str, audio_path: Path) -> dict:
++def _post_whisper(endpoint: str, api_key: str, model: str, audio_path: Path,
++                  verbose: bool = True) -> dict:
+     if audio_path.stat().st_size > MAX_UPLOAD_BYTES:
+         raise SystemExit("Audio file exceeds the 24,000,000-byte upload budget; split it before upload.")
+-    fields = {
+-        "model": model,
+-        "response_format": "verbose_json",
+-        "temperature": "0",
+-    }
++    fields = {"model": model}
++    if verbose:
++        fields.update({"response_format": "verbose_json", "temperature": "0"})
+     body, boundary = _build_multipart(fields, audio_path)
+     if len(body) > MAX_MULTIPART_BYTES:
+         raise SystemExit("Multipart request exceeds the 25,000,000-byte limit.")
+@@ -355,14 +434,14 @@ def transcribe_video(
+     Returns (segments, backend_used). Raises SystemExit on any failure.
+     """
+     if api_key is not None and backend is None:
+-        raise SystemExit("An API key requires an explicit groq or openai backend.")
++        raise SystemExit("An API key requires an explicit groq, openai, or siliconflow backend.")
+     if backend == "whisperx":
+         if api_key is not None:
+             raise SystemExit("WhisperX does not accept an API key.")
+         from local_whisperx import transcribe_audio
+         segments = transcribe_audio(extract_audio(video_path, audio_out))
+         return segments, "whisperx"
+-    if backend not in (None, "groq", "openai"):
++    if backend not in (None, "groq", "openai", "siliconflow"):
+         raise SystemExit("Unknown transcription backend.")
+     if backend is None or api_key is None:
+         detected_backend, detected_key = load_api_key(preferred=backend)
+@@ -372,7 +451,7 @@ def transcribe_video(
+     if not backend or not api_key:
+         setup_py = Path(__file__).resolve().parent / "setup.py"
+         raise SystemExit(
+-            "No Whisper API key available. Set GROQ_API_KEY (preferred) or OPENAI_API_KEY "
++            "No Whisper API key available. Set GROQ_API_KEY, OPENAI_API_KEY, or SILICONFLOW_API_KEY "
+             "in the environment or in ~/.config/watch/.env. "
+             f"Run `python3 {setup_py}` to configure."
+         )
+@@ -381,6 +460,13 @@ def transcribe_video(
+     audio_path = extract_audio(video_path, audio_out)
+     audio_bytes = audio_path.stat().st_size
+ 
++    if backend == "siliconflow":
++        segments = _transcribe_siliconflow(audio_path, audio_out.parent, api_key)
++        if not segments:
++            print("[watch] SiliconFlow detected no speech", file=sys.stderr)
++        print(f"[watch] transcribed {len(segments)} chunk segments via siliconflow", file=sys.stderr)
++        return segments, backend
++
+     def transcribe_one(path: Path) -> list[dict]:
+         return _transcribe_file(backend, api_key, path)
+ 
+@@ -416,7 +502,7 @@ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description="Transcribe local media with the selected Whisper backend.")
+     parser.add_argument("video")
+     parser.add_argument("audio_out", nargs="?", default="audio.mp3", type=Path)
+-    parser.add_argument("--backend", choices=["groq", "openai", "whisperx"])
++    parser.add_argument("--backend", choices=["groq", "openai", "siliconflow", "whisperx"])
+     args = parser.parse_args()
+     try:
+         segments, backend = transcribe_video(args.video, Path(args.audio_out), backend=args.backend)

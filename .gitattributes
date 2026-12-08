@@ -1,0 +1,3 @@
+# Byte-exact files: watch_adaptive.py pins the SHA-256 of the patched upstream scripts (CRLF).
+# Never convert line endings anywhere in this branch.
+* -text
