@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .adaptive_runner import AdaptiveError, AdaptiveResult, AdaptiveRunner, AdaptiveSettings
 from .jobs import JobOutcome
 from .links import VideoRef, platform_label
 from .result_cache import ResultCache
@@ -54,12 +55,14 @@ __all__ = [
 logger = logging.getLogger("plugin.local.video-understanding.pipeline")
 
 TIER_LABELS = {
+    "adaptive": "完整观看（按画面信息量自适应抽帧 + 文字稿）",
     "full": "完整观看（画面 + 文字稿）",
     "transcript": "只听了文字稿（视频较长）",
     "metadata": "只看了标题、简介和现成字幕（视频太长）",
 }
 CONTENT_MAX_CHARS = 2800
 RETRY_MIN_SECONDS = 120.0  # 总时限只剩这么多时不再重试下载（重试一次通常要几分钟）
+ADAPTIVE_MIN_RUN_SECONDS = 300.0  # 留给 watch-long 下载 + 抽帧的最少时间；不够就直接用 watch
 
 
 @dataclass
@@ -71,6 +74,7 @@ class PipelineSettings:
     frames: FrameDensity = field(default_factory=FrameDensity)  # 按时长定抽帧上限（简版、详细版各一套）
     detail_level: str = DEFAULT_LEVEL  # 详细版的篇幅档位（决定缓存键；目标字数由理解层按素材量算）
     download_retries: int = 1  # 下载因网络不稳定失败时重试几次（403、412、已删除等不重试）
+    adaptive: Optional[AdaptiveSettings] = None  # 只给 /watch 的详细版：长视频走 watch-long
 
 
 def cache_key(ref_key: str, style: str = STYLE_BRIEF, level: str = DEFAULT_LEVEL) -> str:
@@ -96,10 +100,25 @@ def _clock(sec: Optional[float]) -> str:
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
 
 
+def transcript_label(via: str) -> str:
+    """文字稿来源的中文说法：B站 AI 字幕、人工/平台字幕、语音转写。"""
+    via = str(via or "")
+    low = via.lower()
+    if "bilibili ai" in low or "ai-zh" in low:
+        return "B站 AI 字幕"
+    if low.startswith("captions"):
+        return "字幕"
+    if low.startswith("whisper"):
+        return "语音转写"
+    return "文字稿"
+
+
 def _evidence_label(rec: dict[str, Any]) -> str:
     saw, heard = rec.get("saw_frames"), rec.get("used_transcript")
-    via = str(rec.get("transcript_via") or "")
-    src = "字幕" if via.startswith("captions") else ("语音转写" if via else "文字稿")
+    src = transcript_label(str(rec.get("transcript_via") or ""))
+    if saw and heard and rec.get("engine") == "watch-long":
+        sheets = rec.get("contact_sheets") or 0
+        return f"看了 {rec.get('frame_count') or '若干'} 帧画面" + (f"（{sheets} 张联系表 + 原图细看）" if sheets else "") + f" + {src}"
     if saw and heard:
         return f"看了 {rec.get('frame_count') or '若干'} 帧画面 + {src}"
     if saw:
@@ -177,10 +196,10 @@ class VideoPipeline:
     async def process(self, ref: VideoRef, question: str = "") -> JobOutcome:
         """处理一个视频。简版还是详细版由 ``settings.style`` 决定（插件按用途各建一个流水线）。"""
         started = time.monotonic()
-        deadline = started + float(self.settings.job_timeout_seconds)
+        deadline = [started + float(self.settings.job_timeout_seconds)]  # 走 watch-long 时会放宽
 
         def remaining() -> float:
-            return max(1.0, deadline - time.monotonic())
+            return max(1.0, deadline[0] - time.monotonic())
 
         runner = WatchRunner(self.watch_settings, self.runs_root, self.tools())
         title = ref.title_hint or ""
@@ -212,6 +231,35 @@ class VideoPipeline:
             main: WatchReport = rep
             budget = 0
             retried = 0
+            engine_notes: list[str] = []
+            adaptive_rec: Optional[dict[str, Any]] = None
+            a = self.settings.adaptive
+            if self.settings.style == STYLE_DETAIL and a is not None and a.applies(rep.duration_s):
+                deadline[0] = max(deadline[0], started + float(a.job_timeout_seconds))
+                try:
+                    ar = await self._run_adaptive(runner, ref, remaining)
+                except AdaptiveError as exc:
+                    note = f"watch-long 没跑成，回落 watch（{exc.kind}：{str(exc)[:200]}）"
+                    engine_notes.append(note)
+                    logger.warning("%s %s", ref.key_str, note)
+                else:
+                    main, tier = ar.report, "adaptive"
+                    meta.tier = tier
+                    adaptive_rec = {
+                        "profile": a.profile,
+                        "frames": len(ar.report.frames),
+                        "contact_sheets": len(ar.report.contact_sheets),
+                        "per_minute": ar.stats.get("per_minute"),
+                        "max_gap_sec": ar.stats.get("max_gap_sec"),
+                        "exit_code": ar.exit_code,
+                        "elapsed_s": round(ar.elapsed, 1),
+                    }
+                    if ar.caption_problem:
+                        engine_notes.append(f"watch-long 没拿到字幕：{ar.caption_problem[:160]}")
+                    if ar.contact_error:
+                        engine_notes.append(f"watch-long {ar.contact_error}，改为均匀挑原图")
+                    if ar.warnings:
+                        engine_notes.append("watch-long 告警：" + "、".join(ar.warnings[:3]))
             if tier == "full":
                 budget = frame_budget(rep.duration_s, self.settings.frames)
                 full, retried = await self._run_retrying(
@@ -237,12 +285,13 @@ class VideoPipeline:
                 summary = understood.summary
                 backend, saw, heard = understood.backend, understood.saw_frames, understood.used_transcript
                 truncated, cost, notes = understood.transcript_truncated, understood.cost_usd, understood.notes
+                notes = [*engine_notes, *notes]
                 plan = understood.length_plan
             else:  # 超长且无现成字幕：只用简介，不调模型
                 desc = meta.description.strip()
                 summary = ("视频简介（节选）：\n" + desc[:800]) if desc else "没有简介，也没有现成字幕。"
                 summary += "\n（视频太长，没有下载观看。）"
-                backend, saw, heard, truncated, cost, notes = "none", False, False, False, None, []
+                backend, saw, heard, truncated, cost, notes = "none", False, False, False, None, list(engine_notes)
                 plan = None
 
             record = {
@@ -262,6 +311,8 @@ class VideoPipeline:
                 "transcript_truncated": truncated,
                 "frame_count": len(main.frames) if saw else 0,
                 "frame_budget": budget,
+                "engine": main.engine,
+                "contact_sheets": len(main.contact_sheets) if saw else 0,
                 "download_retries": retried,
                 "summary": summary,
                 "style": self.settings.style,
@@ -270,6 +321,10 @@ class VideoPipeline:
                 "elapsed_s": round(time.monotonic() - started, 1),
                 "created_at": time.time(),
             }
+            if adaptive_rec is not None:
+                record["adaptive"] = adaptive_rec
+            if engine_notes:
+                record["engine_notes"] = engine_notes
             if self.settings.style == STYLE_DETAIL:
                 record["detail_level"] = self.settings.detail_level
                 if plan is not None:
@@ -283,12 +338,13 @@ class VideoPipeline:
                 except OSError as exc:
                     logger.warning("写缓存失败：%s", exc)
             logger.info(
-                "视频理解完成 %s tier=%s evidence=%s 帧=%d/%d%s%s backend=%s 用时=%.0fs%s",
+                "视频理解完成 %s tier=%s engine=%s evidence=%s 帧=%d/%s%s%s backend=%s 用时=%.0fs%s",
                 ref.key_str,
                 tier,
+                main.engine,
                 main.evidence,
                 len(main.frames),
-                budget,
+                budget or "不限",
                 (f" 篇幅={plan.level} 素材={plan.material.total}字 目标={plan.target}字 实际={len(summary)}字" if plan else ""),
                 (f" 下载重试={retried}" if retried else ""),
                 backend,
@@ -308,6 +364,20 @@ class VideoPipeline:
             ok = await runner.cleanup()
             if not ok:
                 logger.warning("临时目录没能删干净：%s（下次加载时会再清理）", runner.run_dir.name)
+
+    async def _run_adaptive(self, runner: WatchRunner, ref: VideoRef, remaining: Callable[[], float]) -> AdaptiveResult:
+        """跑 watch-long；给理解阶段留出时间（最多留一半）。失败抛 AdaptiveError，由调用方回落 watch。"""
+        a = self.settings.adaptive
+        assert a is not None
+        left = remaining()
+        run_timeout = left - min(float(a.claude_timeout_seconds), left / 2)
+        if run_timeout < ADAPTIVE_MIN_RUN_SECONDS:
+            raise AdaptiveError(f"总时限只剩 {int(left)} 秒，不够跑 watch-long", "adaptive_no_time")
+        await asyncio.to_thread(runner.prepare)
+        adaptive = AdaptiveRunner(a, env=runner.env())
+        return await adaptive.run(
+            ref.url, runner.run_dir, cookies_file=runner.cookies_source(ref.platform), timeout=run_timeout
+        )
 
     async def _run_retrying(
         self,

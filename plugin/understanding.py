@@ -57,6 +57,7 @@ LLMGenerate = Callable[..., Awaitable[dict[str, Any]]]
 
 CLAUDE_TIMEOUT_BASE_FRAMES = 12  # claude_cli.timeout_seconds 是按 12 帧定的
 CLAUDE_TIMEOUT_CAP_SECONDS = 600.0
+CONTACT_MAX_SIDE = 1600  # internal 后端附联系表时不缩太小，格子上的序号和时间要看得清
 
 
 def even_pick(items: Sequence[Any], n: int) -> list[Any]:
@@ -92,6 +93,9 @@ class UnderstandingSettings:
     detail_level: str = DEFAULT_LEVEL  # 详细版的篇幅档位：brief | standard | full
     length: LengthRatio = field(default_factory=LengthRatio)  # 该档位的压缩比与上下限
     length_plan: Optional[LengthPlan] = None  # 每次理解时由 Understander 按素材量算出
+    long_transcript_char_limit: int = 120000  # watch-long 的长视频：文字稿整段送（1 小时约 1.5 万字）
+    zoom_frames: int = 30  # watch-long：看完联系表后最多再单独打开多少张原图
+    long_fallback_frames: int = 60  # watch-long 没出联系表时，均匀挑多少张原图给模型
 
 
 @dataclass
@@ -102,12 +106,15 @@ class ClaudeCliSettings:
     max_budget_usd: float = 0.3
     max_retries: int = 2  # CLAUDE_CODE_MAX_RETRIES；网关不通时 CLI 默认会长时间重试
     extra_seconds_per_frame: float = 6.0  # 帧数超过 12 张时，每多一张放宽的超时（秒）
+    max_timeout_seconds: float = CLAUDE_TIMEOUT_CAP_SECONDS  # 按帧放宽后的封顶
+    long_timeout_seconds: float = 1800.0  # watch-long 的长视频（联系表 + 原图细看 + 全文字稿）
+    long_max_budget_usd: float = 8.0
 
     def timeout_for(self, frame_count: int) -> float:
-        """claude 逐张 Read 帧图，帧越多越慢：以 12 帧为基准按张放宽，最多放宽到 600 秒（基础值更大时以基础值为准）。"""
+        """claude 逐张 Read 帧图，帧越多越慢：以 12 帧为基准按张放宽，最多放宽到封顶值（基础值更大时以基础值为准）。"""
         base = float(self.timeout_seconds)
         extra = max(0, int(frame_count) - CLAUDE_TIMEOUT_BASE_FRAMES) * max(0.0, float(self.extra_seconds_per_frame))
-        return min(base + extra, max(base, CLAUDE_TIMEOUT_CAP_SECONDS))
+        return min(base + extra, max(base, float(self.max_timeout_seconds)))
 
 
 @dataclass
@@ -182,11 +189,17 @@ def build_prompt(
     nonce: Optional[str] = None,
     style: str = STYLE_BRIEF,
     plan: Optional[LengthPlan] = None,
+    zoom_frames: int = 30,
 ) -> tuple[str, bool]:
-    """返回 ``(提示词, 文字稿是否被截断)``。资料区用随机边界，防止字幕里伪造"资料区结束"。"""
+    """返回 ``(提示词, 文字稿是否被截断)``。资料区用随机边界，防止字幕里伪造"资料区结束"。
+
+    watch-long 的报告带联系表（``report.contact_sheets``）：``paths`` 模式先读全部联系表、再按序号打开原图细看；
+    ``attached`` 模式附上的就是联系表本身。
+    """
     tag = nonce or secrets.token_hex(4)
     begin, end = f"<<<视频资料-{tag}>>>", f"<<<视频资料结束-{tag}>>>"
     frames = report.frames if report else []
+    sheets = list(report.contact_sheets) if report else []
     transcript, truncated = report.transcript_text(transcript_char_limit) if report else ("", False)
 
     has_frames = bool(frames) and frames_mode != "none"
@@ -203,7 +216,18 @@ def build_prompt(
         req = _detail_requirements(has_frames, bool(transcript), q, plan)
     else:
         req = _brief_requirements(has_frames, bool(transcript), q)
-    if has_frames and frames_mode == "paths":
+    if has_frames and frames_mode == "paths" and sheets:
+        req += [
+            "- 画面资料是「联系表」：每张联系表把一组帧的缩略图排成网格，每格标着「#序号 时间」；"
+            "带 P 标记的是保护帧（画面局部有变化，或者解说正指着画面），通常是关键画面。",
+            f"- 先用 Read 按顺序把 {len(sheets)} 张联系表全部看完（一次读一两张），建立对全片画面的印象。",
+            f"- 然后挑需要看清的帧，按「帧索引」里的路径用 Read 打开原图细看，最多 {max(1, int(zoom_frames))} 张："
+            "小字、数字、参数、图表和坐标轴、标注和箭头、P 标记的帧、文字稿里说「这里 / 如图 / 可以看到」的地方。"
+            "可以一次同时打开 3～4 张。",
+            "- 联系表和原图都看完、文字稿通读一遍之后再动笔；不要先分段总结再拼起来，直接按全片写。",
+            "- 数字、型号、人名和专有名词以画面为准：文字稿是自动识别的，常把这些听错。",
+        ]
+    elif has_frames and frames_mode == "paths":
         req.append(
             "- 先用 Read 工具查看下面列出的每一张帧图片，全部看完再动笔；"
             "可以在一次回复里同时发起多个 Read（比如一次 6～8 张），不必一张一张来回。"
@@ -219,9 +243,25 @@ def build_prompt(
         data.append("标签：" + "、".join(_clean(t, 30) for t in meta.tags[:10]))
     if meta.description:
         data.append("简介（节选）：\n" + _clean(meta.description, 800))
-    if frames and frames_mode == "paths":
+    if frames and frames_mode == "paths" and sheets:
+        data.append(f"联系表（共 {len(sheets)} 张，按时间顺序；用 Read 查看）：")
+        for i, s in enumerate(sheets, 1):
+            last = s.first_index + max(1, s.count) - 1
+            data.append(f"- 联系表 {i}：#{s.first_index}～#{last}，{_clock(s.start)}～{_clock(s.end)}  {Path(s.path).as_posix()}")
+        index = report.frame_index if report else {}
+        data.append(f"帧索引（共 {len(frames)} 帧；需要细看时按路径打开原图）：")
+        for i, f in enumerate(frames, 1):
+            n = index.get(os.path.normcase(os.path.abspath(f.path)), i)
+            mark = " P" if f.reason.endswith("[P]") else ""
+            data.append(f"- #{n} t={f.t}{mark} {Path(f.path).as_posix()}")
+    elif frames and frames_mode == "paths":
         data.append(f"帧图片（共 {len(frames)} 张，按时间顺序；用 Read 工具查看）：")
         data += [f"- t={f.t} {Path(f.path).as_posix()}" for f in frames]
+    elif frames and frames_mode == "attached" and frames[0].reason == "contact":
+        data.append(
+            f"联系表：共 {len(frames)} 张，按时间顺序附在本消息末尾；每张把一组帧的缩略图排成网格，"
+            "每格标着「#序号 时间」，带 P 标记的是关键画面。每张前有它覆盖的时间范围。"
+        )
     elif frames and frames_mode == "attached":
         data.append(f"帧图片：共 {len(frames)} 张，按时间顺序附在本消息末尾，每张前有时间标注。")
     if transcript:
@@ -474,11 +514,18 @@ class ClaudeCliBackend:
             self._exe = find_claude_executable(self.settings.executable) or ""
         return self._exe or None
 
-    async def run(self, prompt: str, frames_dir: Optional[str], *, timeout: Optional[float] = None) -> ClaudeResult:
+    async def run(
+        self,
+        prompt: str,
+        frames_dir: Optional[str],
+        *,
+        timeout: Optional[float] = None,
+        settings: Optional[ClaudeCliSettings] = None,
+    ) -> ClaudeResult:
         exe = await asyncio.to_thread(self.executable)
         if not exe:
             raise BackendError("找不到 claude CLI 可执行文件")
-        argv = build_claude_argv(exe, self.settings, frames_dir)
+        argv = build_claude_argv(exe, settings or self.settings, frames_dir)
         scratch: Optional[str] = None
         if frames_dir and os.path.isdir(frames_dir):
             cwd = frames_dir
@@ -527,7 +574,17 @@ class ClaudeCliBackend:
     ) -> Understanding:
         frames = report.frames if report else []
         frames_dir = None
-        if frames:
+        long_video = bool(report and report.engine == "watch-long" and report.read_root)
+        if frames and long_video:
+            # watch-long：允许读整个 job 目录（帧 + 联系表都在里面）；每张图都必须确实在这个目录里
+            root = os.path.normcase(os.path.abspath(report.read_root))
+            paths = [f.path for f in frames] + [s.path for s in report.contact_sheets]
+            if any(not os.path.normcase(os.path.abspath(p)).startswith(root + os.sep) for p in paths):
+                raise BackendError("帧或联系表不在 watch-long 的目录里，拒绝放宽读取范围")
+            frames_dir = report.read_root
+            if not report.contact_sheets and len(frames) > settings.long_fallback_frames:
+                report = dataclasses.replace(report, frames=even_pick(frames, settings.long_fallback_frames))
+        elif frames:
             dirs = {os.path.dirname(f.path) for f in frames}
             frames_dir = dirs.pop() if len(dirs) == 1 else None
             if frames_dir is None:
@@ -540,9 +597,15 @@ class ClaudeCliBackend:
             transcript_char_limit=settings.transcript_char_limit,
             style=settings.style,
             plan=settings.length_plan,
+            zoom_frames=settings.zoom_frames,
         )
-        result = await self.run(prompt, frames_dir, timeout=self.settings.timeout_for(len(frames) if frames_dir else 0))
-        notes = [f"claude turns={result.num_turns}"]
+        if long_video:
+            cs = dataclasses.replace(self.settings, max_budget_usd=max(self.settings.max_budget_usd, self.settings.long_max_budget_usd))
+            timeout = max(float(self.settings.long_timeout_seconds), self.settings.timeout_for(len(report.frames)))
+            result = await self.run(prompt, frames_dir, timeout=timeout, settings=cs)
+        else:
+            result = await self.run(prompt, frames_dir, timeout=self.settings.timeout_for(len(frames) if frames_dir else 0))
+        notes = [f"claude model={self.settings.model} turns={result.num_turns}"]
         if result.permission_denials:
             notes.append(f"permission_denials={len(result.permission_denials)}")
         return Understanding(
@@ -629,6 +692,10 @@ class InternalBackend:
         started = time.monotonic()
         notes: list[str] = []
         frames = report.frames if report else []
+        if frames and report is not None and report.contact_sheets:
+            # watch-long：一次请求附不下几百帧，改附联系表（每张是一组缩略图）
+            frames = [FrameInfo(s.path, f"{_clock(s.start)}～{_clock(s.end)}", "contact") for s in report.contact_sheets]
+            notes.append(f"附联系表 {len(frames)} 张代替 {len(report.frames)} 帧原图")
         if frames and len(frames) > max(1, int(settings.max_attached_frames)):
             picked = even_pick(frames, max(1, int(settings.max_attached_frames)))
             notes.append(f"帧数超过单次请求上限，{len(frames)} 帧均匀抽为 {len(picked)} 帧")
@@ -637,13 +704,14 @@ class InternalBackend:
             encoded = await asyncio.to_thread(
                 encode_frames,
                 [(f.t, f.path) for f in frames],
-                max_side=settings.frame_max_side,
+                max_side=CONTACT_MAX_SIDE if frames[0].reason == "contact" else settings.frame_max_side,
                 quality=settings.frame_quality,
                 budget=settings.frames_b64_budget_bytes,
             )
             if encoded:
                 # 提示词里的"共 N 张"要和实际附上的张数一致（抽稀、读失败都会变少）
-                attached = dataclasses.replace(report, frames=[FrameInfo("", t, "") for t, _ in encoded])
+                kind = frames[0].reason if frames[0].reason == "contact" else ""
+                attached = dataclasses.replace(report, frames=[FrameInfo("", t, kind) for t, _ in encoded])
                 text_prompt, truncated = build_prompt(
                     meta,
                     attached,
@@ -655,7 +723,7 @@ class InternalBackend:
                 )
                 content: list[dict[str, Any]] = [{"type": "text", "text": text_prompt}]
                 for t, b64 in encoded:
-                    content.append({"type": "text", "text": f"[帧 t={t}]"})
+                    content.append({"type": "text", "text": f"[{'联系表' if kind else '帧'} t={t}]"})
                     content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
                 messages = [
                     {"role": "system", "content": SYSTEM_PROMPT},
@@ -727,6 +795,8 @@ class Understander:
     def settings_for(self, meta: VideoMeta, report: Optional[WatchReport]) -> UnderstandingSettings:
         """详细版：按这个视频的素材量算出目标字数，并据此收紧截断上限和输出 token 上限。"""
         s = self.settings
+        if report is not None and report.engine == "watch-long":
+            s = dataclasses.replace(s, transcript_char_limit=max(s.transcript_char_limit, s.long_transcript_char_limit))
         if s.style != STYLE_DETAIL:
             return s
         material = measure(

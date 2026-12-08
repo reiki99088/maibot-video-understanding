@@ -376,12 +376,27 @@ class RunnerWithFakeWatch(unittest.TestCase):
 
 
 class SelfCheck(unittest.TestCase):
+    def setUp(self):
+        # 假 watch.py 复制到临时目录，旁边放一个打过 B站字幕补丁的 download.py
+        self.tmp = Path(tempfile.mkdtemp(prefix="vu-selfcheck-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.script = self.tmp / "watch.py"
+        shutil.copyfile(FAKE_WATCH, self.script)
+        (self.tmp / "download.py").write_text("print('[watch] caption-status: {}')\n", encoding="utf-8")
+
     def test_fake_script(self):
         tools = {"yt-dlp": "x", "ffmpeg": "x", "ffprobe": "x", "deno": None}
-        s = W.WatchSettings(watch_script=str(FAKE_WATCH), python_exe=sys.executable, cookies_file="")
+        s = W.WatchSettings(watch_script=str(self.script), python_exe=sys.executable, cookies_file="")
         issues = run(W.self_check(s, tools))
         self.assertEqual([lvl for lvl, _ in issues], ["warning"])  # 只有 deno 缺失
         self.assertIn("deno", issues[0][1])
+
+    def test_bilibili_subs_patch_missing(self):
+        (self.tmp / "download.py").write_text("# upstream original\n", encoding="utf-8")
+        s = W.WatchSettings(watch_script=str(self.script), python_exe=sys.executable, cookies_file="")
+        issues = run(W.self_check(s, {n: "x" for n in W.TOOL_NAMES}))
+        self.assertEqual(len(issues), 1)
+        self.assertIn("B站字幕补丁", issues[0][1])
 
     def test_missing_script_and_tools(self):
         s = W.WatchSettings(watch_script="C:/nope/watch.py", cookies_file="C:/nope/cookies.txt")
@@ -394,7 +409,7 @@ class SelfCheck(unittest.TestCase):
         old = os.environ.get("FAKE_WATCH_HELP")
         os.environ["FAKE_WATCH_HELP"] = "usage: watch.py [--engine x] [--whisper {local,groq,openai}]"
         try:
-            s = W.WatchSettings(watch_script=str(FAKE_WATCH), python_exe=sys.executable, cookies_file="")
+            s = W.WatchSettings(watch_script=str(self.script), python_exe=sys.executable, cookies_file="")
             issues = run(W.self_check(s, {n: "x" for n in W.TOOL_NAMES}))
         finally:
             if old is None:

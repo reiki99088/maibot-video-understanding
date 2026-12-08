@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "local.video-understanding",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "name": "视频理解",
-  "description": "给麦麦一个 watch_video 工具和 /watch 指令：看懂群里分享的 B站 / YouTube 视频（抽帧 + 字幕/转写），复用本机 watch skill 与 claude CLI，失败回落 MaiBot 内部视觉模型。/watch 直接把详细解读以合并转发发到群里。",
+  "description": "给麦麦一个 watch_video 工具和 /watch 指令：看懂群里分享的 B站 / YouTube 视频（抽帧 + 字幕/转写），复用本机 watch skill 与 claude CLI，失败回落 MaiBot 内部视觉模型。/watch 直接把详细解读以合并转发发到群里；长视频改走 watch-long（按画面信息量自适应抽帧 + 联系表）。",
   "author": {
     "name": "local",
     "url": "https://github.com/reiki99088"

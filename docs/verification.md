@@ -15,7 +15,7 @@ cd C:\CodeSpace\maibot-video-understanding
 "C:\Users\<user>\AppData\Roaming\MaiBotOneKeyDesktop\<instance>\python-env\python.exe" -B -m unittest discover -s tests
 ```
 
-结果：**203 个测试全部通过**，用时约 24 秒（2026-11-20，详细解读篇幅加按时长兜底后；连跑 3 轮）。MaiBot 1.4.5 起改为 PyPI 安装，宿主源码在 `modules\MaiBot\.onekey\environments\<id>\Lib\site-packages\src`；测试会自动找这两种位置，导入时把 `MAIBOT_INSTANCE_DIR` 指到临时目录（安装版宿主要求指定实例目录，这样不会往真实实例写日志）。用 `-B` 运行，`plugin\` 里不会生成 `__pycache__`（有专门的测试检查这一点）。
+结果：**230 个测试全部通过**，用时约 28 秒（2026-12-08，接入 watch-long 后；新增 `test_adaptive.py` 26 个，含假 `watch_adaptive.py` 子进程）。MaiBot 1.4.5 起改为 PyPI 安装，宿主源码在 `modules\MaiBot\.onekey\environments\<id>\Lib\site-packages\src`；测试会自动找这两种位置，导入时把 `MAIBOT_INSTANCE_DIR` 指到临时目录（安装版宿主要求指定实例目录，这样不会往真实实例写日志）。用 `-B` 运行，`plugin\` 里不会生成 `__pycache__`（有专门的测试检查这一点）。
 
 | 测试文件 | 覆盖 |
 |---|---|
@@ -62,7 +62,7 @@ M1 部分：6 个能力名都在 `src/plugin_runtime/capabilities/registry.py` �
 |---|---|---|
 | M0-1 vlm 一次 12 张图 | **待人工验收** | 需要在 Runner 里调 `ctx.llm.generate`，探针插件已备好 |
 | M0-2 Runner 里调 watch.py、PATH 前置 | **Runner 外已验证**，Runner 内待验收 | `asyncio.create_subprocess_exec` 调 watch.py 正常。PATH 只留系统目录时，`discover_tools` 在 WinGet Packages 里找到 yt-dlp、ffmpeg / ffprobe（yt-dlp.FFmpeg 构建）、deno 并前置，端到端成功 |
-| M0-3 B站带 Cookie 的字幕轨 | **已验证** | 带 Cookie 时 B站有 `danmaku` 和 `ai-zh` 两条轨，但 watch 取元数据时用的是 `--no-write-subs`，而 yt-dlp 的 B站字幕是延迟获取的，所以 watch 看不到任何字幕轨，探测报告是 “fallback disabled; no captions available”。**不会误选弹幕轨**；B站视频一律走硅基流动转写。AI 字幕（`ai-zh`）可以留到 M4 再用 |
+| M0-3 B站带 Cookie 的字幕轨 | **已验证；2026-12-02 起结论变了** | 当时 watch 取元数据用 `--no-write-subs`，B站字幕是延迟获取的，所以 B站一律走硅基流动转写。2026-12-02 本机给 watch 打了 B站字幕补丁 v3（`download.py`，git blob 9226a57）：已登录时取 `ai-zh` AI 字幕（文字稿来源 `captions (zh, automatic, bilibili AI ai-zh)`，插件显示为“B站 AI 字幕”），没有字幕轨才转写；不会误取弹幕轨。自检会检查补丁是否还在 |
 | M0-4 YouTube 不带 B站 Cookie | **已验证** | `--cookies ""` 能屏蔽 `.env` 里配置的 jar：把 `WATCH_COOKIES_FILE` 指向不存在的路径，传空串的那次退出码 0 且拿到字幕；不传的那次在 yt-dlp `save_cookies` 处失败。插件只给 B站链接带 Cookie 副本 |
 | M0-5 `context.append` 进入下一轮 planner | **待人工验收** | 需要运行中的实例和一个群；探针在指定群注入一条中性标记（不发消息、不调 trigger），然后在 before_request 的 items 里找它 |
 | M0-6 planner 钩子写法生效 | **代码已核对**，实例内待验收 | 宿主代码确认用钩子返回的 `tool_definitions` 替换候选工具；探针用 EARLY 钩子加一个标记工具、LATE 钩子确认收到并删掉，验证钩子链在本实例生效 |
@@ -128,6 +128,28 @@ M0-7 的实测（`tools/m0_claude_probe.py`，Runner 外）：
 ---
 
 ## 复跑记录
+
+### 接入 watch-long，模型按路径分开（2026-12-08）
+
+目标改为追求视频理解和输出的质量。改动：
+
+- `/watch` 超过 10 分钟（不超过 120 分钟）的视频改走 watch-long（Hermes 的 `watch_adaptive.py` v2.1）：按画面信息量自适应抽帧、没有总帧数上限，再出 5×5 联系表；理解时 opus 先看全部联系表，再按序号打开最多 30 张原图，并通读全文字稿（长视频上限 12 万字）。≤10 分钟仍用 watch，上限从 40 帧放到 50。
+- 麦麦自主观看（`watch_video`）仍用 watch，理解模型 haiku → sonnet；`/watch` 用 opus。
+- Sol 终验（`Documents\watch-research\F-Sol终验.md`）遗留的 4 个问题靠调用约束绕开：每次新 `--out`、用完即删；不用 `--reuse` / `--replace` / `--accept-source-gaps` / `--allow-drift` / `contact --overwrite`；退出码 1/2/3/5 回落 watch；退出码 4 只当没字幕。另外核对 manifest 每一帧都在 job 目录内、文件存在、数量与统计一致（防 ffmpeg flush 宽容少帧）。
+- 自检：B站字幕补丁标记（`download.py` 里的 `caption-status`）；watch 三个文件与 watch-long `UPSTREAM_PINS` 的 SHA-256。
+- 启用 watch-long 后，长视频之前用 watch 看的详细解读缓存不再复用。
+
+本机核对（不联网、不调模型）：
+
+| 项 | 结果 |
+|---|---|
+| 自检 | 钉值三个文件一致，无告警 |
+| 用已有的 51 分钟 job（BV1JTn564ETw-v3）的副本跑真实 `contact` | 退出码 0，5.3 秒，8 张联系表 |
+| 插件解析 | 196 帧（169 张保护帧）、1207 行 B站 AI 字幕、时长 51:12；联系表序号 1～196 与帧一一对应 |
+| 生成的详细版提示词 | 约 4.6 万字，文字稿未截断；标准档目标 4000 字、至少 21 段时间线 |
+
+**还没做**：真实联网跑一次 watch-long（下载 + 抽帧）+ opus 读图写解读的端到端，以及装进实例后的 `/watch` 实机验收。
+
 
 ### 下载网络失败重试、总超时 1500 秒（2026-11-15）
 

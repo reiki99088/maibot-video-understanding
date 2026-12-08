@@ -284,6 +284,11 @@ class WatchReport:
     unavailable: list[str] = field(default_factory=list)
     work_dir: str = ""
     info: dict[str, Any] = field(default_factory=dict)  # video.info.json 的白名单字段
+    # watch-long（adaptive_runner）专用；watch.py 的报告里这些都是空的
+    engine: str = "watch"  # watch | watch-long
+    read_root: str = ""  # 理解模型允许读取的目录（watch-long：整个 job 目录，含帧和联系表）
+    contact_sheets: list[Any] = field(default_factory=list)  # adaptive_runner.ContactSheet
+    frame_index: dict[str, int] = field(default_factory=dict)  # 规范化帧路径 → 联系表上的序号
 
     @property
     def has_frames(self) -> bool:
@@ -469,7 +474,7 @@ def choose_tier(duration_s: Optional[float], settings: WatchSettings, *, is_live
     return "metadata"
 
 
-FRAMES_HARD_MAX = 40  # 单个视频最多抽多少帧（配置项的上界也是它）
+FRAMES_HARD_MAX = 50  # 单个视频最多抽多少帧（配置项的上界也是它；与 watch efficient 档的上限一致）
 
 
 @dataclass
@@ -642,6 +647,16 @@ class WatchRunner:
         shutil.copyfile(src, dst)
         return str(dst)
 
+    def cookies_source(self, platform: str) -> Optional[str]:
+        """给 watch-long 用：原 Cookie 文件路径（它自己会复制私有副本，不改原文件）；只对 B站。"""
+        if platform != "bilibili":
+            return None
+        src = self.settings.cookies_path()
+        return str(src) if src and src.is_file() else None
+
+    def prepare(self) -> None:
+        self._prepare()
+
     def env(self) -> dict[str, str]:
         if self._env is None:
             dirs = [*(os.path.expandvars(os.path.expanduser(d)) for d in self.settings.extra_path_dirs), *tool_dirs(self.tools)]
@@ -724,6 +739,19 @@ async def self_check(settings: WatchSettings, tools: dict[str, Optional[str]]) -
                 )
         except OSError as exc:
             issues.append(("error", f"无法运行 watch.py：{exc}"))
+        download = script.parent / "download.py"
+        try:
+            patched = "caption-status" in await asyncio.to_thread(download.read_text, encoding="utf-8")
+        except (OSError, ValueError):
+            patched = False
+        if not patched:
+            issues.append(
+                (
+                    "warning",
+                    "watch 的 download.py 里没有 B站字幕补丁（caption-status）：可能被 `npx skills update` 覆盖，"
+                    "B站视频会退回语音转写；请按 ~/.config/watch/patches/README.txt 重新打补丁",
+                )
+            )
     for name in TOOL_NAMES:
         if not tools.get(name):
             level = "error" if name in ("yt-dlp", "ffmpeg", "ffprobe") else "warning"

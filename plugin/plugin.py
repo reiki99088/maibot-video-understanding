@@ -3,8 +3,9 @@
 两条处理路径共用链接定位、去重、限额、watch.py 与理解后端：
 - 自主观看（``watch_video`` 工具）：planner 自己决定看不看；简版理解（≤1200 字）交回 planner，
   由麦麦用自己的口吻回应；同步等待预算内直接返回，超出则转后台并回灌唤醒 planner。
-- 指令观看（``/watch``）：群友直接下指令；详细解读（按小标题分节，1500～3500 字）由插件直接发到群里
+- 指令观看（``/watch``）：群友直接下指令；详细解读（按小标题分节，篇幅按素材量算）由插件直接发到群里
   （默认合并转发，可选图片卡片 / 纯文本），拦截消息不再交给 planner，发完记一笔进上下文。
+  超过 ``watch_long.min_minutes`` 的视频改走 watch-long（自适应抽帧 + 联系表），没跑成回落 watch。
 M2（见闻沉淀）/ M3（带出与人格）在 ``JobOutcome.record`` 与 planner hook 上扩展。
 
 设计说明见 PLAN.md；验证状态见 docs/verification.md。
@@ -42,6 +43,7 @@ from .understanding import (
     UnderstandingSettings,
     find_claude_executable,
 )
+from .adaptive_runner import PROFILES as ADAPTIVE_PROFILES, AdaptiveSettings, adaptive_self_check
 from .watch_runner import FRAMES_HARD_MAX, FrameDensity, WatchSettings, cleanup_stale_runs, discover_tools, self_check
 
 PLUGIN_ID = "local.video-understanding"
@@ -65,7 +67,7 @@ class PluginSection(PluginConfigBase):
     __ui_label__ = "插件"
     __ui_order__ = 0
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra={"label": "启用插件"})
-    config_version: str = Field(default="1.3.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
+    config_version: str = Field(default="1.4.0", description="配置版本（勿改）", json_schema_extra={"disabled": True})
 
 
 class AccessSection(PluginConfigBase):
@@ -130,7 +132,11 @@ class FramesSection(PluginConfigBase):
         default=12, ge=1, le=FRAMES_HARD_MAX, description="/watch：再短的视频也至少给这么多帧的额度", json_schema_extra={"label": "/watch·下限"}
     )
     detail_max: int = Field(
-        default=40, ge=1, le=FRAMES_HARD_MAX, description="/watch：再长的视频最多抽这么多帧", json_schema_extra={"label": "/watch·上限"}
+        default=50,
+        ge=1,
+        le=FRAMES_HARD_MAX,
+        description="/watch：再长的视频最多抽这么多帧（超过 watch_long.min_minutes 的视频改走 watch-long，不受这个上限）",
+        json_schema_extra={"label": "/watch·上限"},
     )
 
 
@@ -174,18 +180,61 @@ class ClaudeCliSection(PluginConfigBase):
     executable: str = Field(
         default="", description="claude.exe 路径；留空则在 %LOCALAPPDATA%\\Claude-3p\\claude-code 下自动取最新版本"
     )
-    model: str = Field(default="haiku", description="模型别名；sonnet/opus 在本机配置里都指向贵得多的模型")
-    timeout_seconds: int = Field(default=240, ge=30, le=900, description="单次调用超时（秒），按 12 帧定")
+    model: str = Field(default="sonnet", description="麦麦自主观看（watch_video 简版）用的模型别名")
+    detail_model: str = Field(default="opus", description="/watch 详细解读用的模型别名（追求质量用 opus）")
+    timeout_seconds: int = Field(default=240, ge=30, le=1800, description="单次调用超时（秒），按 12 帧定")
     extra_seconds_per_frame: float = Field(
-        default=6.0, ge=0, le=60, description="帧数超过 12 张时每多一张放宽的超时（秒）；放宽后最多 600 秒"
+        default=6.0, ge=0, le=60, description="帧数超过 12 张时每多一张放宽的超时（秒）；放宽后最多 max_timeout_seconds"
     )
-    max_budget_usd: float = Field(default=0.3, ge=0.01, le=5, description="单次调用花费上限（美元）")
+    max_timeout_seconds: int = Field(default=900, ge=60, le=3600, description="按帧数放宽后的超时封顶（秒）")
+    max_budget_usd: float = Field(default=1.0, ge=0.01, le=20, description="自主观看单次调用花费上限（美元）")
+    detail_max_budget_usd: float = Field(default=3.0, ge=0.01, le=20, description="/watch 详细解读单次调用花费上限（美元）")
     max_retries: int = Field(default=2, ge=0, le=10, description="API 重试次数；网关不通时可快速失败并回落")
+
+
+class WatchLongSection(PluginConfigBase):
+    """/watch 的长视频改走 watch-long（watch_adaptive.py）：按画面信息量自适应抽帧、无总帧数上限，再出联系表给模型看。
+
+    只用于 /watch 详细解读；麦麦自主观看仍用 watch。watch-long 没跑成（脚本缺失、补丁漂移、最终检查不通过等）时自动回落 watch。
+    """
+
+    __ui_label__ = "watch-long 长视频"
+    __ui_order__ = 7
+    enabled: bool = Field(default=True, description="/watch 的长视频是否改走 watch-long", json_schema_extra={"label": "启用"})
+    script: str = Field(
+        default=r"%LOCALAPPDATA%\hermes\scripts\watch_adaptive.py",
+        description="watch_adaptive.py 路径（支持 ~ 与 %VAR%）",
+        json_schema_extra={"label": "脚本路径"},
+    )
+    python_exe: str = Field(
+        default=r"%LOCALAPPDATA%\hermes\tools\python-3.14.9+20261021-win32-x64\python.exe",
+        description="运行 watch_adaptive.py 的 Python（用它验收过的那一个）",
+        json_schema_extra={"label": "Python 路径"},
+    )
+    profile: Literal["review", "interview", "tutorial", "game", "market"] = Field(
+        default="review",
+        description="抽帧档案：review 评测/讲解（默认）| interview 访谈 | tutorial 教程 | game 游戏 | market 行情",
+        json_schema_extra={"label": "抽帧档案"},
+    )
+    min_minutes: float = Field(default=10.0, ge=1, le=600, description="超过这个时长（分钟）才走 watch-long；更短的用 watch")
+    max_minutes: float = Field(default=120.0, ge=1, le=600, description="超过这个时长（分钟）不走 watch-long，回到 watch 的时长分档")
+    asr_fallback: Literal["allow", "deny"] = Field(
+        default="allow", description="没有字幕时是否让 watch 做语音转写（allow 走 watch 配置的转写后端，会产生费用）"
+    )
+    job_timeout_seconds: int = Field(
+        default=3600, ge=600, le=10800, description="走 watch-long 的视频总时限（秒）：下载 + 抽帧 + 理解"
+    )
+    zoom_frames: int = Field(default=30, ge=0, le=200, description="理解时看完联系表后最多再打开多少张原图细看")
+    transcript_char_limit: int = Field(
+        default=120000, ge=10000, le=400000, description="长视频的文字稿最多送多少字（1 小时约 1.5 万字）"
+    )
+    claude_timeout_seconds: int = Field(default=1800, ge=300, le=7200, description="长视频理解（claude CLI）的超时（秒）")
+    claude_max_budget_usd: float = Field(default=8.0, ge=0.1, le=50, description="长视频理解单次调用花费上限（美元）")
 
 
 class CommandSection(PluginConfigBase):
     __ui_label__ = "/watch 指令"
-    __ui_order__ = 7
+    __ui_order__ = 8
     enabled: bool = Field(
         default=True, description="是否启用 /watch 指令（开放范围同上面的群白名单）", json_schema_extra={"label": "启用指令"}
     )
@@ -220,7 +269,7 @@ class DetailLengthSection(PluginConfigBase):
     """/watch 详细解读的篇幅：素材量（文字稿字数 + 不同画面数 × 50 + 简介）× 比例，再夹在下限和上限之间，且不超过素材量。"""
 
     __ui_label__ = "详细解读篇幅"
-    __ui_order__ = 8
+    __ui_order__ = 9
     brief_ratio: float = Field(default=0.05, ge=0.01, le=1.0, description="简要：素材量 × 该比例", json_schema_extra={"label": "简要·比例"})
     brief_min: int = Field(default=150, ge=100, le=TARGET_HARD_MAX, description="简要：最少写多少字", json_schema_extra={"label": "简要·下限"})
     brief_max: int = Field(default=1200, ge=100, le=TARGET_HARD_MAX, description="简要：最多写多少字", json_schema_extra={"label": "简要·上限"})
@@ -240,6 +289,7 @@ class VideoUnderstandingConfig(PluginConfigBase):
     limits: LimitsSection = Field(default_factory=LimitsSection)
     understanding: UnderstandingSection = Field(default_factory=UnderstandingSection)
     claude_cli: ClaudeCliSection = Field(default_factory=ClaudeCliSection)
+    watch_long: WatchLongSection = Field(default_factory=WatchLongSection)
     command: CommandSection = Field(default_factory=CommandSection)
     detail_length: DetailLengthSection = Field(default_factory=DetailLengthSection)
 
@@ -338,6 +388,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
         ws = self._watch_settings()
         self._tools = await asyncio.to_thread(discover_tools, ws.extra_path_dirs)
         issues = await self_check(ws, self._tools)
+        issues += await asyncio.to_thread(adaptive_self_check, self._adaptive_settings(), ws.script_path())
         if self.config.understanding.backend in ("auto", "claude_cli"):
             exe = await asyncio.to_thread(find_claude_executable, self.config.claude_cli.executable)
             if not exe:
@@ -368,6 +419,33 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             transcript_max_minutes=c.limits.transcript_max_minutes,
         )
 
+    def _adaptive_settings(self) -> AdaptiveSettings:
+        w = self.config.watch_long
+        return AdaptiveSettings(
+            enabled=w.enabled,
+            script=w.script,
+            python_exe=w.python_exe,
+            profile=w.profile if w.profile in ADAPTIVE_PROFILES else "review",
+            min_minutes=w.min_minutes,
+            max_minutes=w.max_minutes,
+            asr_fallback=w.asr_fallback,
+            job_timeout_seconds=w.job_timeout_seconds,
+            zoom_frames=w.zoom_frames,
+            transcript_char_limit=w.transcript_char_limit,
+            claude_timeout_seconds=w.claude_timeout_seconds,
+            claude_max_budget_usd=w.claude_max_budget_usd,
+        )
+
+    def _stale_detail(self, cached: dict[str, Any]) -> bool:
+        """watch-long 可用后，长视频之前用 watch 看的详细解读（只听文字稿 / 稀疏抽帧）不再复用，重新看一遍。"""
+        if cached.get("tier") == "adaptive":
+            return False
+        try:
+            duration = float(cached.get("duration_s") or 0)
+        except (TypeError, ValueError):
+            return False
+        return self._adaptive_settings().applies(duration)
+
     def _frame_density(self, style: str) -> FrameDensity:
         f = self.config.frames
         if style == STYLE_DETAIL:
@@ -395,6 +473,8 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             timeout_seconds=c.understanding.timeout_seconds,
             transcript_char_limit=c.understanding.transcript_char_limit,
             max_attached_frames=c.understanding.max_attached_frames,
+            long_transcript_char_limit=c.watch_long.transcript_char_limit,
+            zoom_frames=c.watch_long.zoom_frames,
         )
         if detailed:
             us.summary_max_chars = DETAIL_SUMMARY_MAX_CHARS
@@ -402,11 +482,14 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             us.length = self._length_ratio(level)
         cs = ClaudeCliSettings(
             executable=c.claude_cli.executable,
-            model=c.claude_cli.model,
+            model=(c.claude_cli.detail_model or c.claude_cli.model) if detailed else c.claude_cli.model,
             timeout_seconds=c.claude_cli.timeout_seconds,
-            max_budget_usd=c.claude_cli.max_budget_usd,
+            max_budget_usd=c.claude_cli.detail_max_budget_usd if detailed else c.claude_cli.max_budget_usd,
             max_retries=c.claude_cli.max_retries,
             extra_seconds_per_frame=c.claude_cli.extra_seconds_per_frame,
+            max_timeout_seconds=c.claude_cli.max_timeout_seconds,
+            long_timeout_seconds=c.watch_long.claude_timeout_seconds,
+            long_max_budget_usd=c.watch_long.claude_max_budget_usd,
         )
         understander = Understander(us, claude=ClaudeCliBackend(cs), internal=InternalBackend(self.ctx.llm.generate))
         return VideoPipeline(
@@ -419,6 +502,7 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
                 thumbnails=c.command.thumbnails if detailed else 0,
                 frames=self._frame_density(style),
                 detail_level=level,
+                adaptive=self._adaptive_settings() if detailed and c.watch_long.enabled else None,
             ),
             runs_root=str(self._runs_root()),
             tools=lambda: self._tools,
@@ -738,6 +822,9 @@ class VideoUnderstandingPlugin(MaiBotPlugin):
             key = cache_key(ref.key_str, STYLE_DETAIL, level)
             if self._cache is not None:
                 cached = await self._cache.get(key)
+                if cached and self._stale_detail(cached):
+                    log.info("/watch 缓存 %s 是启用 watch-long 之前的长视频解读，重新看", key)
+                    cached = None
                 if cached and (not question or question == cached.get("question")):
                     log.info("/watch 缓存命中 %s", key)
                     outcome = JobOutcome(True, "", ref.key_str, str(cached.get("title") or ""), from_cache=True, record=cached)

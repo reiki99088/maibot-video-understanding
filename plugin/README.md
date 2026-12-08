@@ -21,20 +21,30 @@ planner 调 watch_video(url / msg_id / question)
   → 45 秒内完成就同步返回；否则先告诉 planner“在后台看”，看完把结果注入上下文并唤醒 planner（失败也会通知）
 ```
 
-- **分档**：≤15 分钟画面 + 文字稿；≤60 分钟只听文字稿；更长只看标题、简介和现成字幕（不调模型）；直播、取不到时长的拒绝。
-- **抽帧密度**（`[frames]`）：完整观看时，抽帧上限按时长算——时长（分钟）× 每分钟帧数，再夹在下限和上限之间（最多 40）。自主观看和 `/watch` 各一套：
+- **两个看视频引擎，按场景分工**：
 
-  | 时长 | 自主观看（每分钟 3，8～20） | `/watch`（每分钟 5，12～40） |
+  | 场景 | 引擎 | 理解模型（claude CLI） |
+  |---|---|---|
+  | `watch_video`（麦麦自主观看，简版） | watch | `claude_cli.model`（默认 sonnet） |
+  | `/watch`，≤10 分钟 | watch（最多 50 帧） | `claude_cli.detail_model`（默认 opus） |
+  | `/watch`，10～120 分钟 | **watch-long**（`watch_adaptive.py`，自适应抽帧 + 联系表） | opus：先看全部联系表，再按序号打开最多 30 张原图细看，通读全文字稿 |
+  | watch-long 没跑成 | 自动回落 watch（日志和记录里有原因） | 同上 |
+
+- **分档**（watch）：`limits.full_max_minutes`（默认 15）以内画面 + 文字稿；`transcript_max_minutes`（默认 60）以内只听文字稿；更长只看标题、简介和现成字幕（不调模型）；直播、取不到时长的拒绝。`/watch` 在 watch-long 的时长范围内不走这套分档。
+- **抽帧密度**（`[frames]`，watch）：完整观看时，抽帧上限按时长算——时长（分钟）× 每分钟帧数，再夹在下限和上限之间（最多 50）。自主观看和 `/watch` 各一套：
+
+  | 时长 | 自主观看（每分钟 3，8～20） | `/watch`（每分钟 5，12～50） |
   |---|---|---|
   | 30 秒 | 8 | 12 |
   | 3 分钟 | 9 | 15 |
   | 6 分钟 | 18 | 30 |
-  | 10 分钟 | 20 | 40 |
-  | 15 分钟 | 20 | 40 |
+  | 10 分钟 | 20 | 50 |
+  | 15 分钟 | 20 | 50（`/watch` 超过 10 分钟改走 watch-long） |
 
-  这只是上限：watch.py 先按镜头切换挑、再去掉几乎重复的画面，画面不怎么动的视频实际会少得多。帧多了 claude CLI 要读更久，超时按帧数自动放宽（以 12 帧为基准，每多一张 +6 秒，最多 600 秒）；internal 后端一次最多附 24 张，帧更多时均匀抽稀。
+  这只是上限：watch.py 先按镜头切换挑、再去掉几乎重复的画面，画面不怎么动的视频实际会少得多。帧多了 claude CLI 要读更久，超时按帧数自动放宽（以 12 帧为基准，每多一张 +6 秒，封顶 `claude_cli.max_timeout_seconds`，默认 900 秒）；internal 后端一次最多附 24 张，帧更多时均匀抽稀。
+- **watch-long**（`[watch_long]`）：按画面信息量抽帧、没有总帧数上限（51 分钟的讲解视频约 200 帧，其中大半是“局部变化 / 解说正指着画面”的保护帧），每次另出 5×5 的联系表。插件的用法刻意避开了 Sol 终验遗留的 4 个问题：每次用本次临时目录下的新 `--out`、用完即删；不用 `--reuse` / `--replace` / `--accept-source-gaps` / `--allow-drift` / `contact --overwrite`；最终检查没通过（退出码 3）、上游补丁漂移（2）、出错（1、5）都回落 watch；字幕预检的退出码 4 只当“没字幕”，帧照样用。另外核对 manifest 里每一帧都在 job 目录内、文件存在、数量和统计一致。没字幕时默认让 watch 做语音转写（`asr_fallback = "allow"`）。理解时 claude 只被允许读这次的 job 目录。internal 后端附不下几百帧，改附联系表。
 - **理解后端**（`understanding.backend`）：
-  - `auto`（默认）：先用本机 claude CLI（haiku），失败回落 MaiBot 内部模型。
+  - `auto`（默认）：先用本机 claude CLI，失败回落 MaiBot 内部模型。
   - `claude_cli`：只用 claude CLI。claude 只被允许读本次帧目录（`Read(<帧目录>/**)` + `--permission-mode dontAsk`），提示词走 stdin，环境变量按白名单传递，不读取也不复制任何令牌。
   - `internal`：MaiBot 的 `vlm` 槽位一次发全部帧（最多 `understanding.max_attached_frames` 张）；失败或没有画面时，用 `utils` 槽位只总结文字稿。
 - **结果缓存**：客观理解按视频（平台 + id + 分P）缓存 30 天，跨群复用；这不是记忆，只是省下重复下载和理解的开销。
@@ -102,7 +112,8 @@ planner 调 watch_video(url / msg_id / question)
 
 ## 依赖（本机已具备）
 
-- watch skill：`~/.agents/skills/watch/scripts/watch.py`（插件只调用，不修改）。硅基流动转写补丁如被 `npx skills update` 覆盖，自检会在日志里提醒。
+- watch skill：`~/.agents/skills/watch/scripts/watch.py`（插件只调用，不修改）。本机打了两个补丁：硅基流动转写、B站字幕（已登录时先用 B站 AI 字幕 `ai-zh`，没有才转写）。被 `npx skills update` 覆盖时自检会在日志里提醒（`--help` 里的 siliconflow、`download.py` 里的 `caption-status`，以及 watch-long 钉住的三个文件的 SHA-256）。
+- watch-long：`%LOCALAPPDATA%\hermes\scripts\watch_adaptive.py`，用 Hermes 自带的 Python 3.14 运行（`watch_long.python_exe`）。钉值直接从脚本里的 `UPSTREAM_PINS` 读，重打补丁后只需要更新脚本里的钉值。
 - yt-dlp、ffmpeg、ffprobe、deno：插件会自己在配置目录、PATH、`%LOCALAPPDATA%\Microsoft\WinGet\Links` 和 `WinGet\Packages` 里查找，并把所在目录前置到子进程的 PATH。MaiBot 进程启动得早，它的 PATH 里通常没有这些工具。
 - B站 Cookie：`~/.config/watch/www.bilibili.com_cookies.txt`。只用于 B站链接，每次复制一份到临时目录，子进程结束立即删除。
 - claude CLI：自动取 `%LOCALAPPDATA%\Claude-3p\claude-code` 下的最新版本。
@@ -111,7 +122,7 @@ planner 调 watch_video(url / msg_id / question)
 
 ## 配置
 
-首次加载会生成 `config.toml`，各项说明见 [config.example.toml](config.example.toml)。配置版本 1.1.0 起用 `[frames]` 取代了原来的 `watch.max_frames`（固定 12）；1.2.0 加了 `command.detail_level` 和 `[detail_length]`；1.3.0 把 `limits.job_timeout_seconds` 默认从 900 改成 1500、加了 `limits.download_retries`（已安装的配置里填过的 900 升级时会保留，要手动改）。宿主升级旧配置时会保留群白名单等已有设置，删掉已移除的项，新项取默认值。重点：
+首次加载会生成 `config.toml`，各项说明见 [config.example.toml](config.example.toml)。配置版本 1.1.0 起用 `[frames]` 取代了原来的 `watch.max_frames`（固定 12）；1.2.0 加了 `command.detail_level` 和 `[detail_length]`；1.3.0 把 `limits.job_timeout_seconds` 默认从 900 改成 1500、加了 `limits.download_retries`（已安装的配置里填过的 900 升级时会保留，要手动改）；1.4.0 加了 `[watch_long]`、`claude_cli.detail_model` / `detail_max_budget_usd` / `max_timeout_seconds`，`claude_cli.model` 默认从 haiku 改成 sonnet、`max_budget_usd` 从 0.3 改成 1.0、`frames.detail_max` 从 40 改成 50（**已安装的配置里原来的值会保留，要手动改**）。宿主升级旧配置时会保留群白名单等已有设置，删掉已移除的项，新项取默认值。重点：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
@@ -123,11 +134,19 @@ planner 调 watch_video(url / msg_id / question)
 | `limits.job_timeout_seconds` | 1500 | 单个视频处理总时限（含重试）。B站分到不稳定的下载节点时一次下载就要五六分钟 |
 | `limits.download_retries` | 1 | 下载因网络不稳定（读超时、断连）失败时重试几次；重新请求常会换到别的节点。403、412、已删除等不重试，总时限只剩不到 120 秒也不重试 |
 | `frames.brief_per_minute` / `brief_min` / `brief_max` | 3 / 8 / 20 | 自主观看的抽帧密度与上下限 |
-| `frames.detail_per_minute` / `detail_min` / `detail_max` | 5 / 12 / 40 | `/watch` 的抽帧密度与上下限 |
+| `frames.detail_per_minute` / `detail_min` / `detail_max` | 5 / 12 / 50 | `/watch` 的抽帧密度与上下限（watch） |
 | `understanding.backend` | `auto` | `auto` / `claude_cli` / `internal` |
 | `understanding.max_attached_frames` | 24 | internal 后端一次最多附几张图 |
-| `claude_cli.max_budget_usd` | 0.3 | 单次调用花费上限 |
-| `claude_cli.extra_seconds_per_frame` | 6 | 超过 12 帧时每多一张放宽的超时（秒），最多放宽到 600 秒 |
+| `claude_cli.model` / `detail_model` | `sonnet` / `opus` | 自主观看 / `/watch` 用的模型 |
+| `claude_cli.max_budget_usd` / `detail_max_budget_usd` | 1.0 / 3.0 | 自主观看 / `/watch` 单次调用花费上限（美元） |
+| `claude_cli.extra_seconds_per_frame` / `max_timeout_seconds` | 6 / 900 | 超过 12 帧时每多一张放宽的超时（秒）与封顶 |
+| `watch_long.enabled` | `true` | `/watch` 的长视频是否走 watch-long |
+| `watch_long.min_minutes` / `max_minutes` | 10 / 120 | 走 watch-long 的时长范围（分钟，不含下限） |
+| `watch_long.profile` | `review` | 抽帧档案：`review` / `interview` / `tutorial` / `game` / `market` |
+| `watch_long.asr_fallback` | `allow` | 没字幕时是否转写 |
+| `watch_long.job_timeout_seconds` | 3600 | 走 watch-long 的视频总时限（下载 + 抽帧 + 理解） |
+| `watch_long.zoom_frames` | 30 | 看完联系表后最多再打开几张原图 |
+| `watch_long.claude_timeout_seconds` / `claude_max_budget_usd` | 1800 / 8.0 | 长视频理解的超时与花费上限 |
 | `command.enabled` | `true` | 是否启用 `/watch` |
 | `command.output` | `forward` | `forward` / `image` / `text` |
 | `command.thumbnails` | 6 | 附带几张画面截图（0 = 不带） |
@@ -160,6 +179,7 @@ planner 调 watch_video(url / msg_id / question)
 | `detail.py` | `/watch` 的指令解析、详细解读分节、合并转发节点、HTML 卡片、纯文本分条 |
 | `links.py` | 链接抽取、分类、规范化、短链解析（防 SSRF） |
 | `watch_runner.py` | 工具定位、watch.py 子进程（超时杀进程树）、报告解析、分档、失败分类、清理 |
+| `adaptive_runner.py` | watch-long（`watch_adaptive.py`）的 `run` / `contact` 子进程、manifest 核对与转换、补丁钉值自检 |
 | `understanding.py` | claude_cli / internal 两个理解后端与自动回落 |
 | `pipeline.py` | 单个视频的完整流程（简版 / 详细版）、缩略图、给 planner 的文本 |
 | `jobs.py` | 任务去重、并发闸门、同步等待、后台回灌、限额 |

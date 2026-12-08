@@ -83,12 +83,14 @@ class PipelineFactory:
 
 
 def make_plugin(
-    tmp: Path, *, groups=("123",), sync_wait=45, message=None, streams=None, cooldown=0, quota=30, command=None, caps=None
+    tmp: Path, *, groups=("123",), sync_wait=45, message=None, streams=None, cooldown=0, quota=30, command=None, caps=None,
+    watch_long=None,
 ):
     p = M.create_plugin()
     p.set_plugin_config(
         {
-            "plugin": {"enabled": True, "config_version": "1.3.0"},
+            "plugin": {"enabled": True, "config_version": "1.4.0"},
+            "watch_long": dict(watch_long or {"enabled": False}),  # 默认不碰本机真实的 watch-long
             "access": {"allowed_groups": list(groups), "allow_private": False},
             "watch": {"watch_script": str(FAKE_WATCH), "cookies_file": ""},
             "limits": {"sync_wait_seconds": sync_wait, "per_stream_cooldown_seconds": cooldown, "daily_quota": quota},
@@ -153,10 +155,14 @@ class LoadAndManifest(unittest.TestCase):
         self.assertEqual(cfg.access.allowed_groups, [])  # 默认对所有群关闭
         self.assertFalse(cfg.access.allow_private)
         self.assertEqual(cfg.understanding.backend, "auto")
-        self.assertEqual(cfg.claude_cli.model, "haiku")
+        self.assertEqual((cfg.claude_cli.model, cfg.claude_cli.detail_model), ("sonnet", "opus"))
+        self.assertEqual((cfg.claude_cli.max_budget_usd, cfg.claude_cli.detail_max_budget_usd), (1.0, 3.0))
         self.assertEqual(cfg.limits.sync_wait_seconds, 45)
         self.assertEqual((cfg.command.enabled, cfg.command.output, cfg.command.thumbnails), (True, "forward", 6))
-        self.assertEqual(cfg.plugin.config_version, "1.3.0")
+        self.assertEqual(cfg.plugin.config_version, "1.4.0")
+        wl = cfg.watch_long
+        self.assertEqual((wl.enabled, wl.profile, wl.min_minutes, wl.max_minutes, wl.asr_fallback), (True, "review", 10.0, 120.0, "allow"))
+        self.assertEqual((wl.job_timeout_seconds, wl.claude_timeout_seconds, wl.zoom_frames), (3600, 1800, 30))
         self.assertEqual((cfg.limits.job_timeout_seconds, cfg.limits.download_retries), (1500, 1))
         self.assertEqual(cfg.command.detail_level, "standard")
         d = cfg.detail_length
@@ -166,7 +172,7 @@ class LoadAndManifest(unittest.TestCase):
         )
         f = cfg.frames
         self.assertEqual((f.brief_per_minute, f.brief_min, f.brief_max), (3.0, 8, 20))
-        self.assertEqual((f.detail_per_minute, f.detail_min, f.detail_max), (5.0, 12, 40))
+        self.assertEqual((f.detail_per_minute, f.detail_min, f.detail_max), (5.0, 12, 50))
         self.assertEqual((cfg.understanding.max_attached_frames, cfg.claude_cli.extra_seconds_per_frame), (24, 6.0))
         self.assertNotIn("max_frames", cfg.watch.model_dump())
         example = tomllib.loads((PLUGIN_DIR / "config.example.toml").read_text(encoding="utf-8"))
@@ -323,6 +329,45 @@ class HandlerTests(unittest.TestCase):
             self.assertTrue(any("claude" in m for m in msgs))  # 配了不存在的 claude.exe
 
         self._with_plugin(body)
+
+    def test_startup_self_check_watch_long(self):
+        fake_wa = Path(__file__).with_name("fake_watch_adaptive.py")
+
+        async def body(p, ctx):
+            await p._ready
+            msgs = [m for _, m in p._issues]
+            # 假脚本钉的哈希是全 0 / 全 1，和假 watch 目录里的文件对不上 → 提示补丁漂移、长视频回落 watch
+            self.assertTrue(any("watch-long" in m and "回落 watch" in m for m in msgs), msgs)
+
+        self._with_plugin(body, watch_long={"enabled": True, "script": str(fake_wa), "python_exe": sys.executable})
+
+        async def body_missing(p, ctx):
+            await p._ready
+            self.assertTrue(any("找不到 watch-long 脚本" in m for _, m in p._issues))
+
+        self._with_plugin(body_missing, watch_long={"enabled": True, "script": str(self.tmp / "nope.py")})
+
+    def test_stale_detail_cache(self):
+        p, _ = make_plugin(self.tmp, watch_long={"enabled": True})
+        self.assertTrue(p._stale_detail({"tier": "transcript", "duration_s": 1800}))
+        self.assertTrue(p._stale_detail({"tier": "full", "duration_s": 1200}))
+        self.assertFalse(p._stale_detail({"tier": "adaptive", "duration_s": 1800}))
+        self.assertFalse(p._stale_detail({"tier": "full", "duration_s": 300}))  # 短视频本来就用 watch
+        self.assertFalse(p._stale_detail({"tier": "metadata", "duration_s": 3 * 3600}))  # 超过 watch-long 上限
+        p, _ = make_plugin(self.tmp, watch_long={"enabled": False})
+        self.assertFalse(p._stale_detail({"tier": "transcript", "duration_s": 1800}))
+
+    def test_pipeline_wiring_models(self):
+        p, _ = make_plugin(self.tmp, watch_long={"enabled": True})
+        brief = p._pipeline(M.STYLE_BRIEF)
+        detail = p._pipeline(M.STYLE_DETAIL)
+        self.assertIsNone(brief.settings.adaptive)  # 自主观看不走 watch-long
+        self.assertIsNotNone(detail.settings.adaptive)
+        self.assertEqual(brief.understander.claude.settings.model, "sonnet")
+        self.assertEqual(detail.understander.claude.settings.model, "opus")
+        self.assertEqual(detail.understander.claude.settings.max_budget_usd, 3.0)
+        self.assertEqual(detail.understander.claude.settings.long_max_budget_usd, 8.0)
+        self.assertEqual(detail.understander.settings.zoom_frames, 30)
 
 
 class CommandTests(unittest.TestCase):
